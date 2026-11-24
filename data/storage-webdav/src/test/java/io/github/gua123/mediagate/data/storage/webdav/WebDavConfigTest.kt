@@ -55,6 +55,22 @@ class WebDavConfigTest {
     }
 
     @Test
+    fun `并行读路数允许 0 到 8`() {
+        // 0 是 kill switch（完全旧行为），1..8 是稳态路数；9 以上没有意义也没测过
+        assertEquals(3, WebDavConfig(baseUrl = "https://h").parallelReadWindows)
+        assertEquals(0, WebDavConfig(baseUrl = "https://h", parallelReadWindows = 0).parallelReadWindows)
+        assertEquals(8, WebDavConfig(baseUrl = "https://h", parallelReadWindows = 8).parallelReadWindows)
+        for (bad in listOf(-1, 9, 64)) {
+            try {
+                WebDavConfig(baseUrl = "https://h", parallelReadWindows = bad)
+                fail("应当拒绝 parallelReadWindows = $bad")
+            } catch (e: IllegalArgumentException) {
+                assertTrue(e.message!!.contains("parallelReadWindows"))
+            }
+        }
+    }
+
+    @Test
     fun `派生值 requestBaseUrl basePath host`() {
         val config = WebDavConfig(baseUrl = "https://dav.example.com/", rootPath = "/媒体 库/")
         assertEquals("https://dav.example.com/媒体 库", config.requestBaseUrl)

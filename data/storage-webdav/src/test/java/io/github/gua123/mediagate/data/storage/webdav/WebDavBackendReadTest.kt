@@ -140,7 +140,8 @@ class WebDavBackendReadTest {
         backend.openRead("data.bin", offset = 1, length = 2).use { readAll(it) }
         assertTrue(backend.caps.randomAccess)
         assertTrue(backend.caps.rangeHeader)
-        assertEquals(4, backend.caps.maxParallelReads)
+        // 2026-11-25：并行读抬到 8（与 SFTP 的连接通道对齐），上层预读窗口按这个数换算
+        assertEquals(8, backend.caps.maxParallelReads)
         assertTrue(backend.caps.writable && !backend.caps.resumeByRest)
     }
 

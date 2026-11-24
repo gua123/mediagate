@@ -40,6 +40,28 @@ internal const val MAX_REDIRECTS: Int = 5
 /** 重定向状态码（OkHttp 被我们关掉了自动跟随，见 defaultClient）。 */
 internal val REDIRECT_CODES: Set<Int> = setOf(301, 302, 303, 307, 308)
 
+/** 限流（Too Many Requests）：并行读要据此降级，见 [WebDavParallelBudget]。 */
+internal const val HTTP_TOO_MANY_REQUESTS: Int = 429
+
+/** 服务不可用（通常也是限流/过载的表现，与 429 同等对待）。 */
+internal const val HTTP_UNAVAILABLE: Int = 503
+
+/**
+ * 解析 `Retry-After`（可能是秒数，也可能是 HTTP 日期），返回毫秒；解析不了返回 null。
+ *
+ * 服务器说「30 s 后再来」时，我们的 60 s 回抬节奏就该让位给它——它比我们更清楚自己有多忙。
+ * 日期形式只认 RFC 1123（规范里 Retry-After 只允许这一种日期格式）。
+ */
+internal fun parseRetryAfterMillis(value: String?, nowMs: Long): Long? {
+    val text = value?.trim().orEmpty()
+    if (text.isEmpty()) return null
+    text.toLongOrNull()?.let { return (it * 1000L).coerceAtLeast(0L) }
+    val at = runCatching {
+        Instant.from(DateTimeFormatter.RFC_1123_DATE_TIME.parse(text)).toEpochMilli()
+    }.getOrNull() ?: return null
+    return (at - nowMs).coerceAtLeast(0L)
+}
+
 /**
  * 构造 Range 请求头（R4 拖拽 seek 的最小单位）。
  *

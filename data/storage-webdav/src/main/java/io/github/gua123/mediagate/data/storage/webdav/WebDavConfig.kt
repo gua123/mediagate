@@ -24,6 +24,9 @@ import io.github.gua123.mediagate.data.storage.api.StorageException
  * @param extraHeaders 附加请求头（如自建反代的 `X-Auth-Token`）。协议头（Range / Depth / Content-Type /
  *   Accept-Encoding）以后端内部为准，同名会被覆盖；若这里给了 `Authorization`，则不再附加 Basic 头
  *   （认证完全交给调用方）。
+ * @param parallelReadWindows 流内并行读窗口路数（2026-11-25 用户要求：WebDAV 连接通道与 SFTP 一致）。
+ *   **0 = 完全旧行为**（单窗口串行，kill switch：线上出问题改一个字段就能回到改造前）；
+ *   1..8 = 稳态同时在飞的 Range 请求数。默认 3 的理由见字段注释。
  */
 data class WebDavConfig(
     val baseUrl: String,
@@ -35,6 +38,7 @@ data class WebDavConfig(
     val writeTimeoutMs: Long = DEFAULT_WRITE_TIMEOUT_MS,
     val allowInsecureHttp: Boolean = true,
     val extraHeaders: Map<String, String> = emptyMap(),
+    val parallelReadWindows: Int = DEFAULT_PARALLEL_READ_WINDOWS,
 ) {
 
     init {
@@ -49,6 +53,9 @@ data class WebDavConfig(
             "超时必须为正数：connect=$connectTimeoutMs read=$readTimeoutMs write=$writeTimeoutMs"
         }
         require(extraHeaders.keys.none { it.isBlank() }) { "extraHeaders 的键不能为空" }
+        require(parallelReadWindows in 0..MAX_PARALLEL_READ_WINDOWS) {
+            "parallelReadWindows 必须在 0..$MAX_PARALLEL_READ_WINDOWS（0 = 关闭并行）：$parallelReadWindows"
+        }
         // rootPath 的越界检查（.. 段）在归一化里做，这里翻译成配置错误
         try {
             normalizeWebDavPath(rootPath)
@@ -78,5 +85,18 @@ data class WebDavConfig(
 
         /** R14 字幕写回：与读超时同量级。 */
         const val DEFAULT_WRITE_TIMEOUT_MS: Long = 15_000L
+
+        /**
+         * 流内并行读的默认路数：3。
+         *
+         * 定 3 而不是更高：HTTP 每一路都是独立 TCP（不像 SFTP 是长连接会话里的通道），
+         * 3 路已经能把"服务器按单连接限速"的瓶颈拉开三倍；再往上，家用 NAS 的反代
+         * 很容易直接 429（那反而更慢），而且客户端并发占满时拖拽首帧也会抖。
+         * 起播段还会自动 +1 到 4 路（见 WebDavRangeStream 的 BOOST_PARALLEL）。
+         */
+        const val DEFAULT_PARALLEL_READ_WINDOWS: Int = 3
+
+        /** 并行路数上限（与 Caps.maxParallelReads 的 8 对齐，单测里按这个值断言）。 */
+        const val MAX_PARALLEL_READ_WINDOWS: Int = 8
     }
 }

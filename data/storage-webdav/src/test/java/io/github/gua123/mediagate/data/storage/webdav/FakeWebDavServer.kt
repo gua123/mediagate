@@ -11,6 +11,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 假服务器记录下来的一个请求（断言请求头 / 请求体用）。 */
 internal data class RecordedRequest(
@@ -90,6 +91,33 @@ internal class FakeWebDavServer(
     /** "`METHOD rawPath`" → 状态码：命中则直接回该码（测 401/403/405/500 用）。 */
     val forcedStatus = mutableMapOf<String, Int>()
 
+    // ---- 流内并行读（2026-11-25）的观察点与注入点 ----
+    /** 正在处理中的 GET 数。 */
+    private val activeGets = AtomicInteger()
+
+    /** GET 并发峰值（并行窗口据此断言"到底开了几路"）。 */
+    private val peakGets = AtomicInteger()
+
+    val maxConcurrentGets: Int get() = peakGets.get()
+
+    /** 接下来这么多次 GET 直接回 [throttleStatus]（模拟反代限流）；用完后恢复正常。 */
+    private val throttleBudget = AtomicInteger()
+
+    var throttleNextGets: Int
+        get() = throttleBudget.get()
+        set(value) = throttleBudget.set(value)
+
+    /** 限流注入的状态码：默认 429（也可以设 503）。 */
+    var throttleStatus: Int = 429
+
+    /** 限流响应里带不带 Retry-After（秒）；null = 不带。 */
+    var throttleRetryAfterSeconds: Int? = null
+
+    /** 把并发峰值清零（分阶段观察并行度：起播段一段、回落段一段）。 */
+    fun resetConcurrencyPeak() {
+        peakGets.set(activeGets.get())
+    }
+
     val requests = CopyOnWriteArrayList<RecordedRequest>()
 
     val port: Int get() = server.address.port
@@ -97,7 +125,8 @@ internal class FakeWebDavServer(
     val baseUrl: String get() = "http://$advertisedHost:$port"
 
     init {
-        server.executor = Executors.newFixedThreadPool(4)
+        // 8 条线程：并行读要同时压 3~4 条 GET + PROPFIND，4 条会把"并发"卡在测试自己身上
+        server.executor = Executors.newFixedThreadPool(8)
         server.createContext("/") { exchange -> handle(exchange) }
     }
 
@@ -129,9 +158,14 @@ internal class FakeWebDavServer(
 
     /** 建文件（父目录自动补齐）。 */
     fun addFile(path: String, content: String) {
+        addBinaryFile(path, content.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    /** 建二进制文件（并行读用例要几 MiB 的内容，别走字符串）。 */
+    fun addBinaryFile(path: String, content: ByteArray) {
         val normalized = path.trim('/')
         addDir(parentOf(normalized))
-        files[normalized] = content.toByteArray(StandardCharsets.UTF_8)
+        files[normalized] = content
     }
 
     /** 按 rawPath 过滤出请求（断言「发了几次」「带了什么头」）。 */
@@ -143,6 +177,9 @@ internal class FakeWebDavServer(
     // ---------------------------------------------------------------- 内部实现
 
     private fun handle(exchange: HttpExchange) {
+        // 并发统计从这里开始：请求先卡在 responseDelayMs 上，那段才是"在飞"的主体
+        val isGet = exchange.requestMethod.equals("GET", ignoreCase = true)
+        if (isGet) noteGetStarted()
         try {
             val rawPath = exchange.requestURI.rawPath ?: "/"
             val body = exchange.requestBody.readBytes().toString(StandardCharsets.UTF_8)
@@ -178,7 +215,13 @@ internal class FakeWebDavServer(
             runCatching { respond(exchange, 500, "text/plain", t.toString().toByteArray()) }
         } finally {
             exchange.close()
+            if (isGet) activeGets.decrementAndGet()
         }
+    }
+
+    private fun noteGetStarted() {
+        val now = activeGets.incrementAndGet()
+        peakGets.accumulateAndGet(now) { a, b -> maxOf(a, b) }
     }
 
     private fun handlePropfind(exchange: HttpExchange, rawPath: String, headers: Map<String, String>) {
@@ -200,6 +243,18 @@ internal class FakeWebDavServer(
     }
 
     private fun handleGet(exchange: HttpExchange, rawPath: String, headers: Map<String, String>) {
+        // 限流注入：先于一切正常逻辑，模拟反代 / NAS 直接掐请求
+        if (throttleBudget.getAndUpdate { if (it > 0) it - 1 else 0 } > 0) {
+            val retryAfter = throttleRetryAfterSeconds
+            respond(
+                exchange,
+                throttleStatus,
+                "text/plain",
+                ByteArray(0),
+                if (retryAfter == null) emptyMap() else mapOf("Retry-After" to retryAfter.toString()),
+            )
+            return
+        }
         val path = decodePath(rawPath)
         if (path.isEmpty() || path in dirs) {
             if (directoryGetStatus == 200) {

@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.Credentials
 import okhttp3.Dispatcher
 import okhttp3.EventListener
@@ -246,6 +247,20 @@ class WebDavStorageBackend(val config: WebDavConfig) : StorageBackend {
         }
     }
 
+    /**
+     * 硬超时（[StorageBackend.onHardTimeout]）：清空连接池。
+     *
+     * HTTP 没有 SSH 那种会话状态，不需要"作废会话"；真正的问题是**半死连接**——对端不回
+     * FIN/RST 时，池里那条连接会一直躺在 idle 列表里，下一次请求拿它就直接卡到读超时
+     * （2026-11-17 SFTP 那个"卡死 45 分钟"的同源问题，HTTP 侧的形态）。
+     * `evictAll()` 只关空闲连接，正在读的流不受影响（它们有自己的 Call），代价是下次请求
+     * 重新建一次 TCP/TLS——比再卡 15 s 便宜得多。
+     */
+    override fun onHardTimeout() {
+        AppLog.w(TAG, "硬超时后清空 WebDAV 连接池：" + redactLogUrl(config.requestBaseUrl))
+        runCatching { client.connectionPool.evictAll() }
+    }
+
     override fun close() {
         if (closed) return
         closed = true
@@ -257,14 +272,25 @@ class WebDavStorageBackend(val config: WebDavConfig) : StorageBackend {
     /**
      * 发起一次 GET + Range，返回**尚未对齐**的响应窗口；返回 null 表示 416（偏移已在文件末尾之后）。
      *
-     * 供 [WebDavRangeStream] 调用（内部方法，不属公开 API）；调用方负责在 Dispatchers.IO 上执行。
+     * 供 [WebDavRangeStream] / [WebDavReadWindow] 调用（内部方法，不属公开 API）；调用方负责在
+     * Dispatchers.IO 上执行。
+     *
+     * @param throttleAsSignal 429/503 是否抛 [WebDavRangeThrottledException]（并行窗口要据此降级）。
+     *   默认 false：单窗口的老路径维持原语义，一个字节都不改。
+     * @param onCall 拿到 OkHttp Call 的回调（并行窗口在 close 时 cancel 用）。每个重定向跳都会回调一次。
      */
-    internal fun getRange(path: String, absOffset: Long, spanLength: Long): WebDavWindow? {
+    internal fun getRange(
+        path: String,
+        absOffset: Long,
+        spanLength: Long,
+        throttleAsSignal: Boolean = false,
+        onCall: ((Call) -> Unit)? = null,
+    ): WebDavWindow? {
         val url = buildFileUrl(config.requestBaseUrl, path)
         val range = buildRangeHeader(absOffset, spanLength)
         val request = newRequest(url).header("Range", range).get().build()
         val response = try {
-            execute(request)
+            execute(request, onCall = onCall)
         } catch (e: IOException) {
             throw mapIoFailure(e, "GET $url")
         }
@@ -275,6 +301,15 @@ class WebDavStorageBackend(val config: WebDavConfig) : StorageBackend {
                 return null
             }
             if (code == 207) throw StorageException.NotSupported("目标是目录，不是文件：$path")
+            if (throttleAsSignal && (code == HTTP_TOO_MANY_REQUESTS || code == HTTP_UNAVAILABLE)) {
+                // 并行窗口专用：429/503 要能被识别成「限流」而不是笼统的 5xx，
+                // 上层据此降级 + 压低全局档位。单窗口路径（throttleAsSignal = false）
+                // 维持原语义，一行没动。
+                throw WebDavRangeThrottledException(
+                    code = code,
+                    retryAfterMs = parseRetryAfterMillis(response.header("Retry-After"), System.currentTimeMillis()),
+                )
+            }
             if (code !in 200..299) throw statusException(code, "GET $url")
             val contentType = response.header("Content-Type").orEmpty()
             if (code == 200 && contentType.startsWith("text/html", ignoreCase = true)) {
@@ -358,11 +393,22 @@ class WebDavStorageBackend(val config: WebDavConfig) : StorageBackend {
      * 否则 Basic 凭据会被原样发给第三方主机、或走明文链路；同主机重定向保留（Apache 补尾斜杠那类 301
      * 到处都是，摘了就得重新认证）。方法保持原样重发（303 按 HTTP 语义转 GET）。
      */
-    private fun execute(request: Request, callClient: OkHttpClient = client): Response {
+    // @JvmOverloads：老的两参形态 execute(Request, OkHttpClient) 是既有单测用反射调用的入口
+    // （WebDavRedirectAuthTest 验"重定向时摘 Authorization"），必须继续以真实方法存在
+    @JvmOverloads
+    private fun execute(
+        request: Request,
+        callClient: OkHttpClient = client,
+        onCall: ((Call) -> Unit)? = null,
+    ): Response {
         var current = request
         var hops = 0
         while (true) {
-            val response = callClient.newCall(current).execute()
+            val call = callClient.newCall(current)
+            // 把 Call 交给调用方（并行窗口据此 cancel）：必须在 execute() 之前，
+            // 否则卡在等响应头阶段的请求根本没机会被取消
+            onCall?.invoke(call)
+            val response = call.execute()
             val code = response.code
             val location = if (code in REDIRECT_CODES) response.header("Location") else null
             if (location.isNullOrBlank()) return response
@@ -444,6 +490,14 @@ class WebDavStorageBackend(val config: WebDavConfig) : StorageBackend {
     private fun ensureOpen() {
         if (closed) throw StorageException.Unknown("后端已关闭：$id")
     }
+
+    /**
+     * 服务器当前是否认 Range（未探测过 = 乐观 true）。
+     *
+     * 为什么不让上层读 [caps]：`caps` 每次都新建一个 Caps 对象，而并行窗口的每次 read 都要问
+     * 一遍（探测到「忽略 Range」后要立刻停用并行），这里读的是同一个原子量，零分配。
+     */
+    internal fun isRangeSupported(): Boolean = rangeSupport.get() != false
 
     private fun elapsedMs(startedNanos: Long): Long = (System.nanoTime() - startedNanos) / 1_000_000L
 
@@ -547,10 +601,12 @@ class WebDavStorageBackend(val config: WebDavConfig) : StorageBackend {
         /**
          * 建议并行读上限（plan 4.1 的 Caps.maxParallelReads）。
          *
-         * HTTP 没有会话约束，但媒体场景（播放 + 抽帧 + 缩略图）同时开太多 Range 请求会互相抢带宽，
-         * 4 是局域网下的折中；OkHttp 侧的 maxRequestsPerHost 给到 8 留出余量。
+         * 2026-11-25 从 4 抬到 8：WebDAV 的「连接通道」对齐 SFTP（那边一条连接 = 一条 SSH 会话，
+         * 靠多通道并行读）。HTTP 每一路都是独立 TCP，上限主要受服务器反代约束，8 是"留够余量
+         * 但别把家用 NAS 一次打满"的折中；实际稳态只用 3 路（[WebDavConfig.parallelReadWindows]），
+         * 这个 8 是给上层算预读窗口用的**建议上限**，两条流叠加也不会超过 OkHttp 的 16 路上限。
          */
-        private const val MAX_PARALLEL_READS = 4
+        private const val MAX_PARALLEL_READS = 8
     }
 }
 
@@ -572,10 +628,23 @@ internal fun defaultWebDavClient(config: WebDavConfig): OkHttpClient = OkHttpCli
     .followRedirects(false)
     .followSslRedirects(false)
     .retryOnConnectionFailure(true)
+    // 流内并行读（2026-11-25）：一条流稳态 3 路、起播 4 路，播放 + 抽帧 + 缩略图同时跑也就
+    // 十几条连接。连接池按"8 条 idle"显式给死：默认只有 5，第 6 条起就每次新建 TCP/TLS，
+    // 恰好把并行读最需要省的那点延迟又还回去了；5 分钟与 OkHttp 默认一致（局域网 NAS 的
+    // keep-alive 很少低于它）。
+    .connectionPool(ConnectionPool(MAX_IDLE_CONNECTIONS, KEEP_ALIVE_MINUTES, TimeUnit.MINUTES))
     .dispatcher(
         Dispatcher().apply {
             maxRequests = 64
-            maxRequestsPerHost = 8
+            // 每主机 16：两条播放流（各 3~4 路）+ 抽帧/缩略图也不会互相排队；
+            // 真正约束并发的是 caps.maxParallelReads 与全局档位，不是这里
+            maxRequestsPerHost = 16
         },
     )
     .build()
+
+/** 连接池里保留的 idle 连接数（要覆盖两条流的并行路数，否则每条新请求都重新握手）。 */
+private const val MAX_IDLE_CONNECTIONS = 8
+
+/** idle 连接的存活时间（分钟），与 OkHttp 默认一致。 */
+private const val KEEP_ALIVE_MINUTES = 5L
