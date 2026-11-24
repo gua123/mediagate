@@ -9,6 +9,7 @@ import io.github.gua123.mediagate.media.engine.EngineSelection
 import io.github.gua123.mediagate.media.engine.EngineSwitchPlanner
 import io.github.gua123.mediagate.media.engine.ResizeMode
 import io.github.gua123.mediagate.media.engine.SwitchPlan
+import kotlin.math.roundToInt
 
 /** 播放页状态机（R9/R10/R18）。 */
 enum class VideoPlayerStatus {
@@ -254,6 +255,15 @@ data class VideoPlayerUiState(
 
     /** 缩放档位展示名。 */
     val resizeLabel: String get() = resizeMode.label
+
+    /**
+     * App 侧音量的百分比（0..200），诊断用（2026-11-25）。
+     *
+     * 为什么要把这个数摆到界面上：视频"没声音"时，一半以上的现场是**音量被手势拖到 0**
+     * （或换内核时被重置），但界面上没有任何地方写着当前音量是多少，只能靠猜。
+     * 这是 [volume] 倍率的展示口径，跟内核里的 `player.volume`（同一单位）对得上。
+     */
+    val volumePercent: Int get() = (volume * 100f).roundToInt()
 }
 
 /** 状态事件：ViewModel 只把外部结果翻译成事件，状态迁移全在 [reduce] 里。 */

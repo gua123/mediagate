@@ -2,9 +2,14 @@ package io.github.gua123.mediagate.media.engine
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
@@ -21,6 +26,7 @@ import io.github.gua123.mediagate.core.common.redactPath
 import io.github.gua123.mediagate.core.common.redactProxyUrl
 import io.github.gua123.mediagate.media.proxy.LoopbackHttpProxy
 import io.github.gua123.mediagate.media.proxy.MediaUriCodec
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -117,6 +123,53 @@ class VlcEngine(
     /** 被系统要求压低音量（duck）。 */
     private var duckedByFocus = false
 
+    // ---- 音频输出路由（2026-11-25：蓝牙耳机下视频没声音） ----
+    //
+    // 现场：音频内核（Media3 ExoPlayer）有声音，视频内核（LibVLC）画面正常但没声，接的是蓝牙耳机。
+    // LibVLC 只在起播时建一次 AudioTrack，之后**不监听路由变化**，也不做蓝牙预热（上游 4.x 的 MR !9669
+    // 才补了这件事）。这里补三样：显式 aout（见 buildLibVlc）、起播预热、设备变化时重建一次音频输出。
+
+    /** 主线程 Handler：AudioManager 的设备回调与延迟起播都投到这里（本类所有状态都在主线程）。 */
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** 判定"当前路由"用的媒体属性：与音频焦点那份同口径（USAGE_MEDIA + CONTENT_TYPE_MOVIE）。 */
+    private val mediaAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+        .build()
+
+    /** 设备回调是否已注册（play 时注册、release 时注销，避免重复注册/泄漏）。 */
+    private var audioDeviceCallbackRegistered = false
+
+    /** 上一次因路由变化重建音频输出的时刻（[SystemClock.elapsedRealtime] 毫秒）：防抖用。 */
+    private var lastRouteRestartAtMs = 0L
+
+    /** 延迟起播是否在等（蓝牙预热）；pause/release 必须能把它撤掉，否则会"暂停了自己又响起来"。 */
+    private var delayedPlayPending = false
+
+    /**
+     * 这一遍媒体是否已经真正起过播（[loadMedia] 重置）。
+     *
+     * 蓝牙预热只对"这一次起播"有意义：暂停→继续时 aout 还活着，再等 300 ms 只是白白拖慢续播。
+     */
+    private var playbackStarted = false
+
+    /**
+     * 输出设备变化回调：**只在正在播放、且路由是蓝牙时**重建音频输出。
+     *
+     * 为什么暂停时不动：重建要把媒体重新装载一遍（位置靠 `:start-time` 续上），
+     * 暂停状态下做这件事纯属打扰——用户按下播放时 [play] 自己会重新走一遍预热与建流。
+     */
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            onAudioRouteMaybeChanged("新增设备")
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            onAudioRouteMaybeChanged("移除设备")
+        }
+    }
+
     private var media: MediaSourceRef? = null
     /**
      * 是否已 release（2026-11-18 真机崩溃后加）。
@@ -157,13 +210,32 @@ class VlcEngine(
             if (!pendingPlay) return
             val surface = attachedView as? VlcVideoSurface ?: return
             if (videoOutputAttached && surface.textureView.isAvailable) {
+                // 先把 pendingPlay 落下来再进统一入口：入口内部可能要重排蓝牙预热，
+                // 标志还挂着就会被 50 ms 轮询再起播一次（2026-11-25）
                 pendingPlay = false
                 AppLog.i(TAG, "视频输出已就绪，开始起播（之前收到过 play）")
-                player.play()
+                startPlayback()
             } else {
                 surface.postDelayed(this, 50)
             }
         }
+    }
+
+    /**
+     * 蓝牙预热结束后真正起播（2026-11-25）。
+     *
+     * 为什么不在 play() 里直接 player.play()：VLC 3.x 在蓝牙上开 aout 时 AudioTrack 已经按
+     * "当时的路由"建好，耳机链路（A2DP/LE）还没切过来就建流，常见结果是全程无声；
+     * 上游 4.x 的做法就是等一小会儿（MR !9669），这里照抄到 3.7.7。
+     */
+    private val delayedPlayRunnable = Runnable {
+        delayedPlayPending = false
+        if (released) return@Runnable
+        // 预热到点后必须**先钉住** playbackStarted 再进统一入口：否则入口会判定"这一遍还没起播"，
+        // 路由仍是蓝牙时就再排一次预热——自己把自己排成死循环（2026-11-25）
+        playbackStarted = true
+        AppLog.i(TAG, "蓝牙预热结束，开始起播")
+        startPlayback()
     }
 
     /** 容器尺寸变化时把窗口尺寸告诉 VLC（官方 sample 的 updateVideoSurfaces 同款做法）。 */
@@ -320,7 +392,7 @@ class VlcEngine(
         if (pendingPlay) {
             pendingPlay = false
             AppLog.i(TAG, "视频视图已挂载，开始起播（之前收到过 play）")
-            player.play()
+            startPlayback()
         }
     }
 
@@ -341,18 +413,13 @@ class VlcEngine(
         when (view) {
             is VLCVideoLayout -> {
                 attachLayoutIfReady(view)
-                if (videoOutputAttached) {
-                    player.play()
-                    scheduleOutputRetry()
-                }
+                // 统一入口内部自带 scheduleOutputRetry()，这里不再重复排
+                if (videoOutputAttached) startPlayback()
             }
             is VlcVideoSurface -> {
                 if (view.isAttachedToWindow) attachSurfaceIfReady(view)
                 else view.addOnAttachStateChangeListener(surfaceAttachListener)
-                if (videoOutputAttached && view.textureView.isAvailable) {
-                    player.play()
-                    scheduleOutputRetry()
-                }
+                if (videoOutputAttached && view.textureView.isAvailable) startPlayback()
             }
         }
     }
@@ -372,8 +439,7 @@ class VlcEngine(
         if (pendingPlay && view.textureView.isAvailable) {
             pendingPlay = false
             AppLog.i(TAG, "视频输出已挂载，开始起播")
-            player.play()
-            scheduleOutputRetry()
+            startPlayback()
         }
     }
 
@@ -408,15 +474,27 @@ class VlcEngine(
 
     // ------------------------------------------------------------------ 引擎动作
 
-    override fun setMedia(src: MediaSourceRef) {
+    override fun setMedia(src: MediaSourceRef) = loadMedia(src, startMs = 0L)
+
+    /**
+     * 装载媒体（[setMedia] 与「重建音频输出」共用）。
+     *
+     * [startMs] > 0 时用 `:start-time` 让 demux 直接从该位置开始：重建音频输出必须保住位置，
+     * 而 libvlc 3.0 的 `libvlc_media_player_set_time` 在没有 input 线程时直接返回 -1
+     * （`lib/media_player.c`），重载之后 play 之前恰好没有 input ⇒ setTime 会丢；
+     * 等 play 之后再 seek 又会先闪一帧 0:00。`:start-time` 是 demux 级选项，没有这个时间窗。
+     */
+    private fun loadMedia(src: MediaSourceRef, startMs: Long) {
         media = src
+        // 新一遍播放：aout 会随着新输入重建，预热重新计（见 [playbackStarted]）
+        playbackStarted = false
         // 伪 URI → 回环地址：VLC 只会吃 URL，数据层复用全靠这一步（plan 4.6）
         val url = proxy.playUrlSafe(src.backendId, src.path)
         // 2026-11-18 日志脱敏：「/m/ 之后的 token」按 base64url 解开就是 sftp://user@内网IP:端口/完整路径，
         // 原样落日志等于把内网地址与目录结构一起送出去（截图 / 崩溃报告 / 分享日志都会带走它）。
         // 只留 scheme、端口、载荷长度，再附一个**打码后**的文件名：排障要的是「哪个文件」，不是「哪台机器的哪个目录」。
         AppLog.d(TAG, "LibVLC 播放地址：" + redactProxyUrl(url) + " · 文件 " + redactPath(src.path))
-        val vlcMedia = createMedia(url)
+        val vlcMedia = createMedia(url, startMs)
         try {
             player.media = vlcMedia
         } catch (t: IllegalStateException) {
@@ -435,13 +513,15 @@ class VlcEngine(
         resetTo(EngineState.Preparing)
     }
 
-    /** 造一个带解码与缓存选项的 VLC 媒体。 */
-    private fun createMedia(url: String): Media {
+    /** 造一个带解码与缓存选项的 VLC 媒体（[startMs] > 0 时顺带带上 `:start-time`，见 [loadMedia]）。 */
+    private fun createMedia(url: String, startMs: Long = 0L): Media {
         val safe = cache.sanitized()
         return Media(libVlc, Uri.parse(url)).apply {
             // 网络缓存按连接类型取（LAN 1500 / WAN 4000，见 VlcCachePolicy）；经回环代理时以它为准
             addOption(":network-caching=" + safe.networkCachingMs)
             addOption(":file-caching=" + safe.fileCachingMs)
+            // 秒（浮点）而不是毫秒：VLC 的 start-time 单位是秒
+            if (startMs > 0L) addOption(":start-time=" + String.format(Locale.US, "%.3f", startMs / 1000.0))
             // Android 硬解的真正开关：false = :codec=all（软解），true = :codec=mediacodec_ndk,all。
             // 2026-11-12 用户要求「设置为硬解模式」⇒ 自动 / 强制硬解两档都按 force 走（Android 上
             // force 只影响极老的机型黑名单，正常机型等价于硬解优先）。
@@ -460,6 +540,35 @@ class VlcEngine(
         if (media != null) moveTo(EngineState.Preparing)
     }
 
+    /**
+     * **唯一的起播入口**（2026-11-25 复核补漏）：本类里真正 `player.play()` 的地方只有这里。
+     *
+     * 为什么需要它：蓝牙预热原先只写在 [play] 主路径上，但真实链路里 Compose 的 AndroidView
+     * 是**稍后才 attach** 的——[play] 会先落进 pendingPlay 分支 return，真正起播发生在
+     * [pendingPlayRunnable] / [attachLayoutIfReady] / [retryVideoOutputIfNeeded] /
+     * [attachSurfaceIfReady] 这几处。那些地方原先是裸 `player.play()`，预热一次都跑不到，
+     * 等于修复没生效。收敛到一个入口之后，**任何**路径起播都先过预热。
+     *
+     * 语义：
+     * - [scheduleBluetoothWarmupIfNeeded] 排好了延迟起播 ⇒ 立即返回；到点由 [delayedPlayRunnable]
+     *   再进来（那时 [playbackStarted] 已为 true，不会再排，见下条）。
+     * - 否则把 [playbackStarted] 钉住再真正起播，顺带排一次输出重试（[scheduleOutputRetry]）。
+     *
+     * 递归防线：[delayedPlayRunnable] 与 [reapplyAudioOutput] 都会在调用本方法**之前**把
+     * [playbackStarted] 置 true，所以这里不会再排预热；普通调用点的 [playbackStarted] 为 false，
+     * 只可能排一次（[scheduleBluetoothWarmupIfNeeded] 自己也会先 removeCallbacks 去重）。
+     */
+    private fun startPlayback() {
+        if (released) return
+        // 蓝牙耳机：先等链路（Classic 300 ms / LE 100 ms）再建 aout，否则 3.7.7 常见"有画面没声音"。
+        // 只对"这一遍的第一次起播"生效：暂停后继续时 aout 还在，不该再等（见 [playbackStarted]）。
+        if (!playbackStarted && scheduleBluetoothWarmupIfNeeded()) return
+        playbackStarted = true
+        AppLog.i(TAG, "调用 player.play()")
+        runCatching { player.play() }
+        scheduleOutputRetry()
+    }
+
     override fun play() {
         if (released) return
         // **播完之后再播放**（单曲循环 / 播完手动点播放）：LibVLC 的输入线程在播完时就结束了，
@@ -471,6 +580,8 @@ class VlcEngine(
             moveTo(EngineState.Error("音频焦点被其它应用占用，暂时不能播放（可稍后再试）"))
             return
         }
+        // 真心要播了才监听输出设备：注册在 release 里撤销（2026-11-25）
+        registerAudioDeviceCallback()
         // Compose 还没把视频视图挂上：先记下，等 attach / TextureView available 后再真正起播。
         // 否则 VLC 可能停在 0:00 黑屏（真机截图：标题/控制都在、进度 0:00、时长 --:--）。
         val surface = attachedView as? VlcVideoSurface
@@ -488,9 +599,9 @@ class VlcEngine(
             AppLog.i(TAG, "视频视图尚未挂载，等待 attach 后起播")
             return
         }
-        AppLog.i(TAG, "调用 player.play()")
-        player.play()
-        scheduleOutputRetry()
+        // 真起播统一走 [startPlayback]：蓝牙预热与输出重试都在里面。走这里而不是直接 play()，
+        // 是为了让"surface 稍后 attach"的那几条路径共用同一份预热逻辑（2026-11-25）。
+        startPlayback()
     }
 
     /**
@@ -509,6 +620,8 @@ class VlcEngine(
     override fun pause() {
         if (released) return
         pendingPlay = false
+        // 蓝牙预热还没到点就被暂停：必须撤掉，否则 300 ms 后自己响起来（2026-11-25）
+        cancelBluetoothWarmup()
         attachedView?.removeCallbacks(outputRetryRunnable)
         (attachedView as? VlcVideoSurface)?.removeCallbacks(pendingPlayRunnable)
         if (player.isPlaying) player.pause()
@@ -571,7 +684,8 @@ class VlcEngine(
                 applyVolumeToPlayer()
                 if (resumeOnFocusGain) {
                     resumeOnFocusGain = false
-                    player.play()
+                    // 同一入口：续播时 playbackStarted 已是 true，天然不会再多等那 300 ms
+                    startPlayback()
                 }
             }
 
@@ -597,6 +711,108 @@ class VlcEngine(
         }
     }
 
+    // ------------------------------------------------------------------ 音频输出路由（蓝牙）
+
+    private fun registerAudioDeviceCallback() {
+        val manager = audioManager ?: return
+        if (audioDeviceCallbackRegistered) return
+        audioDeviceCallbackRegistered = runCatching {
+            manager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+            true
+        }.getOrElse { t ->
+            AppLog.w(TAG, "注册音频设备回调失败（蓝牙热切换将不生效）", t)
+            false
+        }
+    }
+
+    private fun unregisterAudioDeviceCallback() {
+        if (!audioDeviceCallbackRegistered) return
+        audioDeviceCallbackRegistered = false
+        runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+    }
+
+    /**
+     * 当前**实际出声**的输出设备。
+     *
+     * 用 `getAudioDevicesForAttributes`（API 33，本工程 minSdk 33）：它按"这条音频属性会从哪出声"回答，
+     * 比 `getDevices(GET_DEVICES_OUTPUTS)`（列出所有挂着的设备，分不清哪个在用）准确。
+     * 取不到就当未知——只在"确实判定为蓝牙"时才重建，宁可不做，也不要在外放上瞎重建。
+     */
+    private fun routedOutputDevice(): AudioDeviceInfo? = runCatching {
+        audioManager?.getAudioDevicesForAttributes(mediaAttributes)?.firstOrNull()
+    }.getOrNull()
+
+    private fun onAudioRouteMaybeChanged(reason: String) {
+        if (released) return
+        val type = routedOutputDevice()?.type
+        AppLog.i(TAG, "音频输出设备变化（" + reason + "）：路由 " + VlcAudioRoute.label(type))
+        // 暂停/未播不动：重建要重载一遍媒体，暂停时做这件事只是打扰（2026-11-25 口径）
+        if (!player.isPlaying) return
+        if (type == null || !VlcAudioRoute.isBluetooth(type)) return
+        reapplyAudioOutput(reason)
+    }
+
+    /**
+     * 路由换成蓝牙后重建音频输出。
+     *
+     * 两步都要：
+     * 1. `setAudioOutput("android_audiotrack")`——把"下一次建 aout 用哪个模块"钉住
+     *    （javap 核对过 3.7.7 确有 `public synchronized boolean setAudioOutput(String)`）；
+     * 2. **重新装载同一媒体**——已经建好的 aout 不会因为 setAudioOutput 而替换，只有新输入才会按
+     *    当前路由重建 AudioTrack。这就是 [restartAfterEnded] 那条"重装媒体"的路径，位置靠 `:start-time` 续上。
+     *
+     * 退化：setAudioOutput 返回 false 或抛异常都照走第 2 步——重载本身就能让 LibVLC 在新路由上
+     * 重建 AudioTrack（模块仍是显式传的 android_audiotrack）。
+     */
+    private fun reapplyAudioOutput(reason: String) {
+        val src = media ?: return
+        val now = SystemClock.elapsedRealtime()
+        // 防抖：一次插拔常常连着来好几条回调，重建是"重载媒体"，不能连着做几遍
+        if (now - lastRouteRestartAtMs < ROUTE_RESTART_MIN_INTERVAL_MS) return
+        lastRouteRestartAtMs = now
+        val position = positionMs()
+        val switched = runCatching {
+            player.setAudioOutput(VlcAudioRoute.AOUT_ANDROID_AUDIOTRACK)
+        }.getOrElse { t ->
+            AppLog.w(TAG, "setAudioOutput 失败，改走重载媒体退化路径", t)
+            false
+        }
+        AppLog.i(
+            TAG,
+            "蓝牙路由重建音频输出（" + reason + "）：setAudioOutput=" + switched + "，位置 " + position + " ms",
+        )
+        loadMedia(src, startMs = position)
+        // 重建音轨是"重载后立刻播"：先钉住 playbackStarted（否则统一入口会再等一轮蓝牙预热，
+        // 续播白白拖 300 ms），再走统一入口
+        playbackStarted = true
+        startPlayback()
+    }
+
+    /**
+     * 蓝牙起播预热：当前路由是蓝牙就晚一点 play，返回 true 表示"已经排好了延迟起播"。
+     *
+     * 时长来自 [VlcAudioRoute.warmupDelayMs]（Classic 300 ms / LE 100 ms，与 VLC 上游 MR !9669 同口径）。
+     */
+    private fun scheduleBluetoothWarmupIfNeeded(): Boolean {
+        val type = routedOutputDevice()?.type ?: return false
+        val delay = VlcAudioRoute.warmupDelayMs(type)
+        if (delay <= 0L) return false
+        val host = attachedView ?: defaultVideoLayout
+        host.removeCallbacks(delayedPlayRunnable)
+        delayedPlayPending = true
+        AppLog.i(TAG, "蓝牙输出（" + VlcAudioRoute.label(type) + "）起播预热 " + delay + " ms")
+        host.postDelayed(delayedPlayRunnable, delay)
+        return true
+    }
+
+    /** 撤掉还没到点的蓝牙预热（pause / release 调；不撤就是"暂停了自己又响起来"）。 */
+    private fun cancelBluetoothWarmup() {
+        if (!delayedPlayPending) return
+        delayedPlayPending = false
+        attachedView?.removeCallbacks(delayedPlayRunnable)
+        defaultVideoLayout.removeCallbacks(delayedPlayRunnable)
+    }
+
     override fun setResizeMode(mode: ResizeMode) {
         resize = mode
         (attachedView as? VlcVideoSurface)?.setResizeMode(mode)
@@ -611,9 +827,22 @@ class VlcEngine(
         rebuildPipeline()
     }
 
-    /** 诊断卡一行：这一场用的是硬解还是软解、网络缓存多少。 */
-    override fun metricsLine(): String =
-        "LibVLC · " + mode.label + " · 网络缓存 " + cache.sanitized().networkCachingMs + " ms"
+    /**
+     * 诊断卡一行：解码档位、网络缓存，外加 **aout 模块 / 当前路由 / 播放器音量**（2026-11-25）。
+     *
+     * 后三项是「视频没声音」的排障三件套：模块选错、路由没跟到蓝牙耳机、音量被拖到 0，
+     * 三者互不相干，都得能一眼看出来。音量取 `player.volume`（0..200 的百分比，与 setVolume 同单位）——
+     * 报 0 就说明确实是自己把音量压到零了，而不是 aout 没建起来。
+     * 注：LibVLC 3.7.7 没有公开的「当前 aout」getter（javap 核对过），这里报的是我们显式传下去的模块名。
+     */
+    override fun metricsLine(): String {
+        val playerVolume = runCatching { player.volume }.getOrDefault(-1)
+        return "LibVLC · " + mode.label +
+            " · 网络缓存 " + cache.sanitized().networkCachingMs + " ms" +
+            " · 输出 " + VlcAudioRoute.AOUT_ANDROID_AUDIOTRACK +
+            " · 路由 " + VlcAudioRoute.label(routedOutputDevice()?.type) +
+            " · 音量 " + playerVolume + "%"
+    }
 
     override fun positionMs(): Long = player.time.coerceAtLeast(0L)
 
@@ -636,6 +865,9 @@ class VlcEngine(
         if (released) return
         released = true
         pendingPlay = false
+        cancelBluetoothWarmup()
+        // 设备回调必须在这里注销：注册的是 engine 自己的匿名对象，不注销就是一条泄漏的 AudioManager 引用
+        unregisterAudioDeviceCallback()
         attachedView?.removeCallbacks(outputRetryRunnable)
         (attachedView as? VlcVideoSurface)?.let { surface ->
             surface.removeCallbacks(pendingPlayRunnable)
@@ -674,6 +906,12 @@ class VlcEngine(
         return LibVLC(
             appContext,
             arrayListOf(
+                // 显式钉住 aout（2026-11-25）：不传的话 LibVLC 会按 HWDecoderUtil 的 SoC 表自己猜。
+                // javap 核对 3.7.7：LibVLC(Context, List) 先扫一遍调用方选项，**只有没人传 "--aout="**
+                // 才补一条——表里只有 Amazon 机型猜 opensles，其余一律 android_audiotrack。
+                // 所以这里传值 ⇒ 库不会覆盖；同时把"小米会不会被猜成 opensles"这个变量彻底消掉
+                // （opensles 在蓝牙路由上更容易碰到开流失败，且它没有 AudioTrack 那套路由跟随能力）。
+                "--aout=" + VlcAudioRoute.AOUT_ANDROID_AUDIOTRACK,
                 "--no-video-title-show",
                 "--no-snapshot-preview",
                 "--network-caching=" + safe.networkCachingMs,
@@ -716,6 +954,10 @@ class VlcEngine(
             // 重建管线时没有媒体：既没有"在播"也没有"播完"，只能是 Idle（显式重置）
             resetTo(EngineState.Idle)
         }
+        // 新 MediaPlayer 的音量是默认的 100%：重建后必须把当前音量再写回去，否则切一次解码档位
+        // 音量就跳回满格（2026-11-25）。这里写的是"新实例的目标音量"，真正生效还要等 aout 建立，
+        // 所以 [onVlcEvent] 的 Playing 分支会再补一次。
+        applyVolumeToPlayer()
     }
 
     private fun onVlcEvent(event: MediaPlayer.Event) {
@@ -741,6 +983,9 @@ class VlcEngine(
             )
             MediaPlayer.Event.Playing -> {
                 (attachedView as? VlcVideoSurface)?.removeCallbacks(outputRetryRunnable)
+                // 音量要等音频输出（aout）真的起来再写一次（2026-11-25）：在此之前的 setVolume
+                // 可能被 LibVLC 丢弃——表现就是切内核/切解码档位/重进播放页后音量留在 100%。
+                applyVolumeToPlayer()
                 moveTo(EngineState.Ready)
             }
 
@@ -801,5 +1046,8 @@ class VlcEngine(
 
     private companion object {
         const val TAG = "engine"
+
+        /** 路由变化重建的最小间隔：一次插拔会连发多条设备回调，重建 = 重载媒体，不能连着做几遍。 */
+        const val ROUTE_RESTART_MIN_INTERVAL_MS = 1_200L
     }
 }

@@ -1179,6 +1179,12 @@ private fun PlayerOptionsSheet(
                 PlayerOptionRow(stringResource(R.string.video_decoder_label), state.decoderLabel, viewModel::cycleDecoderMode)
             }
             PlayerOptionRow(stringResource(R.string.video_resize_label), state.resizeLabel, viewModel::cycleResizeMode)
+            // 诊断（2026-11-25）：视频"没声音"时先看这一行——0% 就是被手势拖到底了，不是内核的问题。
+            // 只读行，故意不可点：音量只该由画面上的手势改，不该在设置弹层里顺手改出个意外值。
+            PlayerInfoRow(
+                stringResource(R.string.video_app_volume_label),
+                stringResource(R.string.video_app_volume_value, state.volumePercent),
+            )
             PlayerOptionRow(
                 stringResource(R.string.video_simple_label),
                 stringResource(if (state.simpleMode) R.string.video_simple_on_state else R.string.video_simple_off_state),
@@ -1206,6 +1212,26 @@ private fun PlayerOptionsSheet(
                 )
             }
         }
+    }
+}
+
+/** 只读信息行：与 [PlayerOptionRow] 同一排版，但没有箭头、不可点（诊断字段用）。 */
+@Composable
+private fun PlayerInfoRow(title: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

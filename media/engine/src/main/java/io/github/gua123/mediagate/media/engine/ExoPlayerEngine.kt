@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.view.View
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -259,6 +260,18 @@ class ExoPlayerEngine(
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             // 缓冲时间（2026-10-20）：起播前攒多少、卡顿恢复前攒多少、最多提前缓多少
             .setLoadControl(PlaybackBufferPolicy.loadControl(bufferSeconds()))
+            // 音频焦点（2026-11-25）：不设的话来电/别的播放器抢焦点时这里不停播（两个声音一起响），
+            // 临时丢焦点也不会自动续播。用法与 LibVLC 侧那份 AudioFocusRequest 保持同一套口径：
+            // USAGE_MEDIA + CONTENT_TYPE_MOVIE，且由 ExoPlayer 自己申请/释放焦点。
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.CONTENT_TYPE_MOVIE)
+                    .build(),
+                /* handleAudioFocus = */ true,
+            )
+            // 拔耳机 / 蓝牙断开时暂停（2026-11-25）：否则声音会直接甩到外放
+            .setHandleAudioBecomingNoisy(true)
             // R18：后台播放时保持网络与 CPU（服务被切后台后不中断）
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()

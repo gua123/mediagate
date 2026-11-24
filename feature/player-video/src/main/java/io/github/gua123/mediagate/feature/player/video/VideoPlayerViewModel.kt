@@ -155,7 +155,6 @@ class VideoPlayerViewModel(
      *    口径是 **READY + 在播 + 没播完**（暂停/加载中/播完/失败都不算，识别任务该跑就跑）。
      */
     private fun attachHosts() {
-        applyVolumeToEngine()
         environment.pip.setActionSink(VideoPipActionSink(::onPipAction))
         // 通知栏/锁屏的上一集/下一集（2026-10-03 用户要求）：复用页面自己的队列逻辑
         environment.playback.setSessionActionSink(
@@ -470,7 +469,12 @@ class VideoPlayerViewModel(
         }
     }
 
-    /** 把当前音量套到内核上（建/换内核之后都要做一次，否则新内核又回到 100%）。 */
+    /**
+     * 把当前音量套到内核上（**建/换内核成功之后**调一次，否则新内核又回到 100%）。
+     *
+     * 调用点只有两处：[open] 与 [performSwitch] 里 `engine = created` 之后——不能挂在 init/attachHosts 上，
+     * 那条路径上 [engine] 还是 null，等于空转（2026-11-25 修）。
+     */
     private fun applyVolumeToEngine() {
         val v = _state.value.volume
         runCatching { engine?.setVolume(v) }
@@ -852,8 +856,9 @@ class VideoPlayerViewModel(
         observe(created)
         val view = created.videoView()
         _videoOutput.value = view
-        // 音量跟着"记住的值"走（换内核/重进播放页都不能回到 100%）
-        runCatching { created.setVolume(_state.value.volume) }
+        // 音量跟着"记住的值"走（换内核/重进播放页都不能回到 100%）：必须在内核创建成功之后写，
+        // 之前挂在 attachHosts() 里（那时 engine 还是 null）只是空转（2026-11-25）。
+        applyVolumeToEngine()
         // **打开即预取**（2026-10-03 用户反馈：新视频第一次打开要等很久）：
         // 不等第一帧来催数据，确定要播就开始在后台拉开头几段
         environment.prefetchHead(path)
@@ -1066,7 +1071,8 @@ class VideoPlayerViewModel(
             observe(created)
             val view = created.videoView()
             _videoOutput.value = view
-            runCatching { created.setVolume(_state.value.volume) }
+            // 新内核的音量同样是默认 100%：换内核后立刻把记住的音量写回去（2026-11-25）
+            applyVolumeToEngine()
             Breadcrumbs.mark("切换内核：开始恢复现场（装载媒体）")
             VideoEngineSwitch.applyRestore(created, plan.restore)
             Breadcrumbs.mark("切换内核：现场恢复完成")
