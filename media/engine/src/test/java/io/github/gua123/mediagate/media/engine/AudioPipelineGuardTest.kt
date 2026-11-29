@@ -22,6 +22,13 @@ import java.io.File
  *
  * 检查函数**自己也要被测试**（第一例用假源码验证它能取到函数体），否则就是个装饰品——
  * 与 feature/player-video 的 GestureInputKeyGuardTest 同一套路。
+ *
+ * 4. **App 音量语义（2026-11-28 需求 A）**：App 100% 必须等于系统媒体音量最大，
+ *    所以两个内核的**手势入口** `applyGainAndSystemVolume` 里必须写系统媒体音量，且**只有它**能写
+ *    （防止与系统反写回环）。
+ * 5. **恢复路径不许碰系统音量（2026-11-29 真机缺陷）**：进播放页/换内核恢复记忆值只走
+ *    `applyGainOnly`（只写播放器增益）。那条路上一旦出现 `systemVolume.apply` / `setStreamVolume`，
+ *    就是"一进播放页把系统音量拉到 150/150、还解静音"的复现。
  */
 class AudioPipelineGuardTest {
 
@@ -33,6 +40,23 @@ class AudioPipelineGuardTest {
         )
         val file = candidates.firstOrNull { it.exists() }
         assertTrue("找不到 $name 源码，护栏失效（目录结构变了要同步改路径）", file != null)
+        return file!!.readText()
+    }
+
+    /**
+     * 读 :app 的应用清单（权限声明在那边）。
+     *
+     * 引擎模块没有自己的源码清单（只有构建产物里的合并结果），所以候选路径要往上跳：
+     * JVM 单测的工作目录是 media/engine，`../../app/...` 才落到仓库根的 app。
+     */
+    private fun manifestSource(): String {
+        val candidates = listOf(
+            File("../../app/src/main/AndroidManifest.xml"),
+            File("../app/src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+        )
+        val file = candidates.firstOrNull { it.exists() }
+        assertTrue("找不到 app/src/main/AndroidManifest.xml，护栏失效（目录结构变了要同步改路径）", file != null)
         return file!!.readText()
     }
 
@@ -153,6 +177,225 @@ class AudioPipelineGuardTest {
         )
     }
 
+    // ---------------------------------------------------------------- App 音量语义（2026-11-28 需求 A）
+
+    /**
+     * 用户原话（需求 A）：「app 中将声音调整到 100% 时，手机本身音量应该也调整到 100%，
+     * app 中多出的 100% 应该是纯音量增强，现在的版本是 app 中 200% 但手机音量可以调整为 20%
+     * 并不是最大的音量。」
+     *
+     * 落到代码就是：两个内核的**手势入口** `applyGainAndSystemVolume` 都必须**先写系统媒体音量**
+     * （口径由 [AudioVolumePlanner] 换算），播放器增益必须**由路由算出来**
+     * （[AudioVolumePlanner.playerGain]），而这份系统写入**只允许**出现在这个入口里——焦点 duck /
+     * 重建管线 / Playing 补写 / 恢复记忆值（`applyGainOnly`）那些非手势路径只能动播放器增益，
+     * 否则就是「App 写系统音量 → 系统回调 → 再写回 App」的回环源。
+     *
+     * 2026-11-28 审计补强：断言一律走 [codeOnly]（剥注释与字符串）。裸 `contains` 太容易被
+     * 注释里的一句 `systemVolume.apply(...)` 骗绿，也抓不到「按钮没接线」这类真回归。
+     */
+    @Test
+    fun 两个内核的手势入口既要写系统音量也要按路由算增益() {
+        val exo = blockAfter(source("ExoPlayerEngine.kt"), "override fun applyGainAndSystemVolume(volume: Float) {")
+        assertTrue("ExoPlayerEngine 里找不到 applyGainAndSystemVolume（护栏失效）", exo != null)
+        val exoCode = codeOnly(exo!!)
+        assertTrue(
+            "ExoPlayerEngine.applyGainAndSystemVolume 必须写系统媒体音量：$exoCode",
+            exoCode.contains("systemVolume.apply("),
+        )
+        assertTrue(
+            "ExoPlayerEngine.applyGainAndSystemVolume 的播放器增益必须由 AudioVolumePlanner.playerGain(route, …) 决定" +
+                "（内核里自己另写 if/else 迟早与系统音量漂移）：$exoCode",
+            exoCode.contains("AudioVolumePlanner.playerGain("),
+        )
+        assertTrue(
+            "ExoPlayerEngine.applyGainAndSystemVolume 必须把这份增益真的写给 player.volume：$exoCode",
+            exoCode.contains("player.volume ="),
+        )
+
+        val vlc = blockAfter(source("VlcEngine.kt"), "override fun applyGainAndSystemVolume(volume: Float) {")
+        assertTrue("VlcEngine 里找不到 applyGainAndSystemVolume（护栏失效）", vlc != null)
+        val vlcCode = codeOnly(vlc!!)
+        assertTrue("VlcEngine.applyGainAndSystemVolume 必须写系统媒体音量：$vlcCode", vlcCode.contains("systemVolume.apply("))
+        assertTrue(
+            "VlcEngine.applyGainAndSystemVolume 的增益也必须由 AudioVolumePlanner.playerGain(route, …) 决定：$vlcCode",
+            vlcCode.contains("AudioVolumePlanner.playerGain("),
+        )
+
+        // 焦点变化（duck）只准动播放器增益：那是最容易顺手写系统音量的地方
+        val focus = blockAfter(source("VlcEngine.kt"), "private fun onAudioFocusChange(change: Int) {")
+        assertTrue("VlcEngine 里找不到 onAudioFocusChange（护栏失效）", focus != null)
+        val focusCode = codeOnly(focus!!)
+        assertTrue(
+            "焦点变化只能动播放器增益（applyVolumeToPlayer），不得写系统音量（回环源）：$focusCode",
+            !focusCode.contains("systemVolume"),
+        )
+    }
+
+    /**
+     * 恢复路径（建核 / 换核 / 恢复记忆值）只写播放器增益：函数体里**不得**出现任何系统音量写入。
+     *
+     * 2026-11-29 真机缺陷：恢复记忆值走的是手势入口，一进播放页就把系统媒体音量拉到 150/150、
+     * 静音也被解掉。这条护栏盯的就是「别再把恢复路径接回系统音量」。
+     */
+    @Test
+    fun 两个内核的恢复入口只写增益且绝不碰系统音量() {
+        val exo = blockAfter(source("ExoPlayerEngine.kt"), "override fun applyGainOnly(volume: Float) {")
+        assertTrue("ExoPlayerEngine 里找不到 applyGainOnly（护栏失效）", exo != null)
+        val exoCode = codeOnly(exo!!)
+        assertTrue(
+            "ExoPlayerEngine.applyGainOnly 的增益必须由 AudioVolumePlanner.gainOnly(…) 算：$exoCode",
+            exoCode.contains("AudioVolumePlanner.gainOnly("),
+        )
+        assertTrue("ExoPlayerEngine.applyGainOnly 必须把增益写给 player.volume：$exoCode", exoCode.contains("player.volume ="))
+        assertTrue("ExoPlayerEngine.applyGainOnly 不得写系统音量：$exoCode", !exoCode.contains("systemVolume.apply"))
+        assertTrue("ExoPlayerEngine.applyGainOnly 不得调 setStreamVolume：$exoCode", !exoCode.contains("setStreamVolume"))
+
+        val vlc = blockAfter(source("VlcEngine.kt"), "override fun applyGainOnly(volume: Float) {")
+        assertTrue("VlcEngine 里找不到 applyGainOnly（护栏失效）", vlc != null)
+        val vlcCode = codeOnly(vlc!!)
+        assertTrue(
+            "VlcEngine.applyGainOnly 的增益必须由 AudioVolumePlanner.gainOnly(…) 算：$vlcCode",
+            vlcCode.contains("AudioVolumePlanner.gainOnly("),
+        )
+        assertTrue(
+            "VlcEngine.applyGainOnly 必须把增益落到播放器（applyVolumeToPlayer）：$vlcCode",
+            vlcCode.contains("applyVolumeToPlayer()"),
+        )
+        assertTrue("VlcEngine.applyGainOnly 不得写系统音量：$vlcCode", !vlcCode.contains("systemVolume.apply"))
+        assertTrue("VlcEngine.applyGainOnly 不得调 setStreamVolume：$vlcCode", !vlcCode.contains("setStreamVolume"))
+    }
+
+    /**
+     * 恢复增益的口径回归（**2026-11-29 返工**）：增益**就是 App 倍率**，不许借 `plan(...).playerGain`。
+     *
+     * 借了 plan 的 playerGain 就等于「≤100% 恒 1.0」⇒ App 记 0% 进播放页不静音、记 50% 不衰减，
+     * App 内音量在恢复路径上形同失效。这条只盯源码形状，数值由 AudioVolumeRouteTest 钉。
+     */
+    @Test
+    fun 恢复增益不许退回plan的playerGain常量口径() {
+        val body = blockAfter(source("AudioVolumeRoute.kt"), "fun gainOnly(appVolume: Float): Float {")
+        assertTrue("AudioVolumeRoute 里找不到 gainOnly（护栏失效）", body != null)
+        val code = codeOnly(body!!)
+        assertTrue(
+            "恢复增益必须直接返回 PlayerEngine.sanitizeVolume(appVolume)（App 倍率本身）：$code",
+            code.contains("sanitizeVolume(appVolume)"),
+        )
+        assertTrue(
+            "恢复增益不得借 plan(...).playerGain（那个口径 ≤100% 恒 1.0，恢复 0%/50% 会失效）：$code",
+            !code.contains(".playerGain"),
+        )
+    }
+
+    /**
+     * 全类兜底：`systemVolume.apply(` 在每个内核里**只出现一次**，而且就在手势入口的函数体里。
+     *
+     * 用「次数 + 函数体」两条一起断言（不是脆弱正则）：以后谁再在恢复/重建/焦点路径里写一次系统音量，
+     * 次数立刻变 2、或位置对不上，这条就红。
+     */
+    @Test
+    fun 全类只有手势入口能写系统音量() {
+        val gesture = "override fun applyGainAndSystemVolume(volume: Float) {"
+        for (name in listOf("ExoPlayerEngine.kt", "VlcEngine.kt")) {
+            val src = source(name)
+            val body = blockAfter(src, gesture)
+            assertTrue("$name 里找不到手势入口（护栏失效）", body != null)
+            assertEquals(
+                "$name 里 systemVolume.apply( 只能出现一次：写系统音量只有一个合法入口（手势）",
+                1,
+                countOf(src, "systemVolume.apply("),
+            )
+            assertTrue(
+                "$name 的那唯一一次必须在手势入口的函数体里：${codeOnly(body!!)}",
+                codeOnly(body).contains("systemVolume.apply("),
+            )
+        }
+    }
+
+    /**
+     * LibVLC 侧写播放器音量的那条路径只能用 [VlcEngine] 的 playerGain。
+     *
+     * 退回 `playbackVolume` 就等于把 0~100% 又压回播放器自身增益（需求 A 白改）：
+     * App 显示 100% 时播放器会额外放大，而系统音量也在最大，响度直接翻倍。
+     */
+    @Test
+    fun VlcEngine写播放器音量只能用增益不能退回App倍率() {
+        val body = blockAfter(source("VlcEngine.kt"), "private fun applyVolumeToPlayer()")
+        assertTrue("VlcEngine 里找不到 applyVolumeToPlayer（护栏失效）", body != null)
+        val code = codeOnly(body!!)
+        assertTrue("applyVolumeToPlayer 必须用 playerGain（≤100% 时恒 1.0，响度归系统音量）：$code", code.contains("playerGain"))
+        assertTrue(
+            "applyVolumeToPlayer 不得退回 playbackVolume（会把 0~100% 又压回播放器）：$code",
+            !code.contains("playbackVolume"),
+        )
+    }
+
+    /**
+     * Media3 侧的量纲（2026-11-28 审计修）：`LoudnessEnhancer.setTargetGain(int)` 收的是**毫贝**。
+     *
+     * 旧实现把 `20·log10(v)` 的 dB 直接传进去：v=2 时 6.02 dB 变 6 mB（≈0.06 dB），200% 等于没增强。
+     * 源码护栏只能盯"有没有走纯函数"，数值本身由 AudioVolumeRouteTest 钉（352 mB / 602 mB）。
+     */
+    @Test
+    fun ExoPlayer的软件增益必须按毫贝下发() {
+        val body = blockAfter(source("ExoPlayerEngine.kt"), "private fun applyBoost(volume: Float) {")
+        assertTrue("ExoPlayerEngine 里找不到 applyBoost（护栏失效）", body != null)
+        val code = codeOnly(body!!)
+        assertTrue(
+            "applyBoost 必须走 AudioVolumePlanner.boostMillibels（mB 换算收在可单测的纯函数里）：$code",
+            code.contains("AudioVolumePlanner.boostMillibels("),
+        )
+        assertTrue("applyBoost 里不得再做 dB 换算（原地 20·log10 就是量纲事故的温床）：$code", !code.contains("log10"))
+        assertTrue("applyBoost 必须把结果写给 setTargetGain：$code", code.contains("setTargetGain("))
+    }
+
+    /**
+     * 重建播放器后不重写音量/增益 ⇒「切一次解码档位，App 里的 150% 掉回 100%」
+     * （2026-11-28 需求 A 的口径直接依赖这一条）。这条路径同样不许写系统音量。
+     */
+    @Test
+    fun 重建播放器后要按当前增益重写音量且不碰系统音量() {
+        val body = blockAfter(source("ExoPlayerEngine.kt"), "private fun rebuildPlayer()")
+        assertTrue("ExoPlayerEngine 里找不到 rebuildPlayer（护栏失效）", body != null)
+        val code = codeOnly(body!!)
+        assertTrue("重建后必须把当前增益写给 player.volume：$code", code.contains("player.volume ="))
+        assertTrue("重建后必须重跑 applyBoost：$code", code.contains("applyBoost("))
+        assertTrue("重建前必须丢掉绑在旧 audio session 上的 LoudnessEnhancer：$code", code.contains("releaseLoudness()"))
+        assertTrue(
+            "重建路径不得写系统音量（只有手势入口 applyGainAndSystemVolume 能写）：$code",
+            !code.contains("systemVolume"),
+        )
+    }
+
+    /**
+     * 防回环的另一半：内核**不读**系统音量、**不监听**音量变化。
+     *
+     * 只允许「App 手势 → 系统音量」这一个方向；一读一反写，用户按音量键就会和 App 打架。
+     */
+    @Test
+    fun 内核不得读系统音量也不得监听音量变化() {
+        for (name in listOf("ExoPlayerEngine.kt", "VlcEngine.kt")) {
+            val code = codeOnly(source(name))
+            assertTrue(
+                "$name 不得调用 getStreamVolume（读了迟早有人顺手反写 App，回环就是这么来的）",
+                !code.contains("getStreamVolume"),
+            )
+            assertTrue(
+                "$name 不得监听 VOLUME_CHANGED / 音量广播（否则用户按音量键会写回 App 再写系统）",
+                !code.contains("VOLUME_CHANGED"),
+            )
+        }
+    }
+
+    @Test
+    fun 清单要声明MODIFY_AUDIO_SETTINGS() {
+        assertTrue(
+            "清单必须声明 MODIFY_AUDIO_SETTINGS（普通权限、安装即授予）：" +
+                "缺了它 AudioManager.setStreamVolume 直接抛 SecurityException，" +
+                "App 里 0~100% 就成了点不动的假刻度",
+            manifestSource().contains("android.permission.MODIFY_AUDIO_SETTINGS"),
+        )
+    }
+
     // ---------------------------------------------------------------- 起播入口（蓝牙预热）
 
     /**
@@ -218,6 +461,18 @@ class AudioPipelineGuardTest {
             }
         }
         return out.toString()
+    }
+
+    /** 纯代码里 [needle] 的出现次数（注释/字符串里的同名字样不算）。 */
+    private fun countOf(src: String, needle: String): Int {
+        val code = codeOnly(src)
+        var count = 0
+        var i = code.indexOf(needle)
+        while (i >= 0) {
+            count++
+            i = code.indexOf(needle, i + needle.length)
+        }
+        return count
     }
 
     /** 纯代码里 `player.play()` 的出现次数（注释/文案不算）。 */

@@ -21,8 +21,6 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import kotlin.math.log10
-import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -81,10 +79,27 @@ class ExoPlayerEngine(
 
     override val speed: Float get() = playbackSpeed
 
-    /** 音量倍率（0..200%）；>100% 的部分由 [loudness] 增益补齐。 */
+    /**
+     * 音量倍率（0..200%）；口径见 [PlayerEngine.volume]：≤100% 由系统媒体音量承载，
+     * >100% 的部分才由 [loudness] 纯增益补齐（2026-11-28 需求 A）。
+     */
     private var playbackVolume: Float = 1f
 
     override val volume: Float get() = playbackVolume
+
+    /**
+     * 当前播放器自身增益（2026-11-28 需求 A）：由 [applyGainAndSystemVolume] / [applyGainOnly]
+     * 算出来，[rebuildPlayer] 用它把音量写回新播放器。1.0 = 原样。口径按路径分两种（2026-11-29 修注释）：
+     * 手势路径 ≤100% 恒 1.0（响度归系统媒体音量）、>100% 才是纯增益；
+     * 恢复路径（[applyGainOnly]）= App 倍率本身，可以 <1（0% 即静音）。
+     */
+    private var playerGain: Float = 1f
+
+    /**
+     * 系统媒体音量（2026-11-28 需求 A）：**只有用户手势入口 [applyGainAndSystemVolume] 写它**。
+     * 不注册监听、不反写 App 音量（防回环的理由见 [SystemMediaVolume] 的类注释）。
+     */
+    private val systemVolume = SystemMediaVolume(appContext)
 
     /** 软件增益（LoudnessEnhancer）：100% 以上才用得到，懒建、释放时清掉。 */
     private var loudness: LoudnessEnhancer? = null
@@ -172,21 +187,57 @@ class ExoPlayerEngine(
     }
 
     /**
-     * 音量：0~100% 交给 ExoPlayer；100%~200% 用 [LoudnessEnhancer] 加增益。
+     * **用户手势路径**：写 App 内增益，并按 App 音量联动系统媒体音量
+     * （2026-11-28 需求 A 口径：**App 100% = 系统媒体音量最大**，超过 100% 才是纯增益）。
      *
-     * 为什么不用 ExoPlayer 直接放大：它只支持 0..1（再大就是削波失真），
-     * 超过原始音量的部分**只能靠系统音效链**——LoudnessEnhancer 正是干这个的（200% ≈ +6 dB）。
+     * - 0~100%：[systemVolume] 写系统媒体音量，`player.volume` 恒为 1.0（播放器不再额外放大）；
+     * - 100%~200%：系统媒体音量钉在最大，`player.volume` 仍是 1.0，多的部分交给 [LoudnessEnhancer]。
+     *
+     * 为什么不用 `player.volume` 直接放大：它只支持 0..1（再大就是削波失真），
+     * 超过原始音量的部分**只能靠系统音效链**——LoudnessEnhancer 正是干这个的
+     * （200% = 6.02 dB = **602 mB**，注意 setTargetGain 的单位是毫贝，见 [applyBoost]）。
+     * 系统音量**只在这一个入口写**（防抖 + 防回环都在 [SystemMediaVolume] 里），本内核别处不碰；
+     * 恢复记忆值走 [applyGainOnly]。
      */
-    override fun setVolume(volume: Float) {
+    override fun applyGainAndSystemVolume(volume: Float) {
         val v = PlayerEngine.sanitizeVolume(volume)
         playbackVolume = v
-        player.volume = v.coerceAtMost(1f)
+        val route = systemVolume.planFor(v)
+        // true = 系统音量已落在这次算出来的档位（或本来就一样）；false = 写不进去/不该写
+        val routed = systemVolume.apply(route)
+        // 系统音量就位 ⇒ 按新口径（≤100% 恒 1.0，>100% 才是增益）；
+        // 落不下去（没权限/免打扰/拿不到上限）⇒ 退回旧语义 = v，保证 App 里的刻度仍然能调响度
+        // 判断收在 AudioVolumePlanner.playerGain 里（纯函数、可单测），两个内核共用同一份口径
+        playerGain = AudioVolumePlanner.playerGain(route, routed, v)
+        player.volume = playerGain.coerceAtMost(1f)
         applyBoost(v)
     }
 
-    /** 把 100% 以上的部分换算成 dB 增益；声轨还没建立时先不发（[play] 里会再补一次）。 */
+    /**
+     * **恢复路径**（建核 / 换核 / 恢复记忆值）：只写 App 内增益，**不碰系统媒体音量、不解静音**。
+     *
+     * 增益 = **App 倍率本身**（[AudioVolumePlanner.gainOnly]）：≤100% 线性作用在 `player.volume` 上
+     * （0% 即静音），>100% 的 `player.volume` 夹在 1.0，超出的部分由 [applyBoost] 按毫贝补。
+     * 这里**完全不碰 [systemVolume]**：进播放页替用户把系统音量拉满（2026-11-29 真机缺陷，
+     * 实测 150/150）不是恢复记忆值该做的事。
+     */
+    override fun applyGainOnly(volume: Float) {
+        val v = PlayerEngine.sanitizeVolume(volume)
+        playbackVolume = v
+        playerGain = AudioVolumePlanner.gainOnly(v)
+        player.volume = playerGain.coerceAtMost(1f)
+        applyBoost(v)
+    }
+
+    /**
+     * 把 100% 以上的部分换算成**毫贝（mB）**增益；声轨还没建立时先不发（[play] 里会再补一次）。
+     *
+     * 量纲（2026-11-28 审计修正）：[LoudnessEnhancer.setTargetGain] 收的是 mB，不是 dB（1 dB = 100 mB）。
+     * 换算式 `20·log10(v) dB × 100 = 2000·log10(v) mB` 收在 [AudioVolumePlanner.boostMillibels]。
+     * 旧实现漏了 ×100：v=2 时 6.02 dB 被当成 6 mB（≈0.06 dB）下发，200% 在 Media3 路径上等于没增强。
+     */
     private fun applyBoost(volume: Float) {
-        val gainDb = if (volume <= 1f) 0 else (20.0 * log10(volume.toDouble())).roundToInt()
+        val gainMb = AudioVolumePlanner.boostMillibels(volume)
         try {
             val sessionId = player.audioSessionId
             if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) return
@@ -194,7 +245,7 @@ class ExoPlayerEngine(
                 it.setEnabled(true)
                 loudness = it
             }
-            enhancer.setTargetGain(gainDb)
+            enhancer.setTargetGain(gainMb)
         } catch (t: RuntimeException) {
             // 个别机型/音轨不支持音效链：退化成"最大 100%"，不影响播放
             AppLog.w(TAG, "音量增益不可用（仍按 100% 播放）", t)
@@ -234,12 +285,7 @@ class ExoPlayerEngine(
 
     override fun release() {
         media = null
-        try {
-            loudness?.release()
-        } catch (t: RuntimeException) {
-            AppLog.w(TAG, "释放音量增益时出错", t)
-        }
-        loudness = null
+        releaseLoudness()
         player.removeListener(listener)
         player.release()
         playerView?.setPlayer(null)
@@ -324,15 +370,41 @@ class ExoPlayerEngine(
         note = null,
     )
 
-    /** 重建播放器（改解码模式）：保留位置/倍速/播放状态/媒体后恢复。 */
+    /**
+     * 释放软件增益：它绑在**某一次 audio session** 上，换播放器就作废。
+     *
+     * 两种场景都要丢：整机释放（[release]）与重建播放器（[rebuildPlayer]）——
+     * 后者不丢的话，旧 enhancer 既不会对新 session 生效，还白占一条音效链。
+     */
+    private fun releaseLoudness() {
+        try {
+            loudness?.release()
+        } catch (t: RuntimeException) {
+            AppLog.w(TAG, "释放音量增益时出错", t)
+        }
+        loudness = null
+    }
+
+    /**
+     * 重建播放器（改解码模式）：保留位置/倍速/播放状态/媒体后恢复。
+     *
+     * 2026-11-28 需求 A 依赖它保住音量：新 ExoPlayer 的音量与增益都是默认值，不重写就是
+     * 「切一次解码档位，App 里的 150% 掉回 100%」。这里**只动播放器增益**——
+     * 系统音量只允许 [applyGainAndSystemVolume] 写（防回环），重建路径碰它就是回环源。
+     */
     private fun rebuildPlayer() {
         val previous = player
         val position = previous.currentPosition.coerceAtLeast(0L)
         val playWhenReady = previous.playWhenReady
         previous.removeListener(listener)
         previous.release()
+        // 旧 enhancer 绑在旧播放器的 audio session 上：先丢掉，applyBoost 会给新 session 重新懒建
+        releaseLoudness()
         player = buildPlayer(mode)
         playerView?.setPlayer(player)
+        // 按当前增益把音量写回新播放器（本轮审计顺带修：原先重建后音量/增益都留在默认值）
+        player.volume = playerGain.coerceAtMost(1f)
+        applyBoost(playbackVolume)
         val current = media
         if (current == null) {
             _state.value = EngineState.Idle

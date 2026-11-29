@@ -74,6 +74,16 @@ data class VideoPlayerUiState(
     val dragging: Boolean = false,
     /** 拖拽中的目标位置（毫秒）。 */
     val dragPositionMs: Long = 0L,
+    /**
+     * seek **落点守卫**的目标位置（毫秒）；null = 守卫未武装（**2026-11-28** 修「快进后进度条回滚」）。
+     *
+     * 为什么要这个字段：LibVLC 的 `setTime` 与 Media3 的 `seekTo` 都是**异步**的，seekTo 之后
+     * 立刻采到的位置很可能还是旧值。守卫武装期间，落后于落点的采样不许覆盖 [positionMs]，
+     * 免得进度条先往回掉一下。判定与常量在 [SeekSettleGuard]（纯逻辑，JVM 可测）。
+     */
+    val seekTargetMs: Long? = null,
+    /** 守卫已经保持过几个采样（上限 [SeekSettleGuard.MAX_HOLD_TICKS]；达到上限就必须接受真实值）。 */
+    val seekHoldTicks: Int = 0,
     /** 是否正在切换内核/解码器（R9/R10：切换期间显示「正在切换解码器…」）。 */
     val switching: Boolean = false,
     /** 切换中的说明文案（由 [EngineSwitchPlanner.describe] 生成）。 */
@@ -134,7 +144,6 @@ data class VideoPlayerUiState(
 
     /** 控制层无操作多少秒后隐藏（2026-10-03 用户要求）；0 = 永不自动隐藏。 */
     val controlsHideSeconds: Int = ControlsAutoHide.DEFAULT_SECONDS,
-    /** 预览帧（图片字节）；抽不到就是 null，HUD 退化成只显示时间。 */
     /** 同内核重建解码器时的「短暂黑屏」提示（R10）。 */
     val blackoutHint: Boolean = false,
     /** 失败分类；[VideoPlayerStatus.ERROR] 时非空。 */
@@ -325,8 +334,6 @@ sealed interface VideoPlayerEvent {
     /** 横滑调进度：结束（提交）或取消（回原处）。 */
     data object GestureSeekEnded : VideoPlayerEvent
 
-    /** 预览帧就绪（抽不到就不会发这个事件）。 */
-
     /** LibVLC 内核探针：开始/结束（[usable] = null 表示没结论）。 */
     data class EngineProbeChanged(val running: Boolean, val usable: Boolean?, val message: String?) :
         VideoPlayerEvent
@@ -419,6 +426,8 @@ fun VideoPlayerUiState.reduce(event: VideoPlayerEvent): VideoPlayerUiState = whe
         errorDetail = null,
         canFallback = false,
         resumeHint = false,
+        seekTargetMs = null,
+        seekHoldTicks = 0,
     )
 
     is VideoPlayerEvent.SiblingsLoaded -> withQueue(event.paths, event.index)
@@ -436,6 +445,8 @@ fun VideoPlayerUiState.reduce(event: VideoPlayerEvent): VideoPlayerUiState = whe
         errorDetail = null,
         canFallback = false,
         resumeHint = false,
+        seekTargetMs = null,
+        seekHoldTicks = 0,
     )
 
     // 装载内核后紧接着就起播（见 ViewModel.open），这里直接给界面一个"在播"的即时反馈，
@@ -452,13 +463,8 @@ fun VideoPlayerUiState.reduce(event: VideoPlayerEvent): VideoPlayerUiState = whe
         canFallback = false,
     )
 
-    is VideoPlayerEvent.Tick -> copy(
-        positionMs = event.positionMs.coerceAtLeast(0L),
-        durationMs = event.durationMs.coerceAtLeast(0L),
-        playing = event.playing,
-        buffering = event.buffering,
-        ended = event.ended,
-    )
+    // 位置落地要走落点守卫：seek 之后的旧采样不许把进度条往回拖（2026-11-28）
+    is VideoPlayerEvent.Tick -> ticked(event)
 
     is VideoPlayerEvent.SpeedChanged -> copy(speed = event.speed)
 
@@ -473,6 +479,8 @@ fun VideoPlayerUiState.reduce(event: VideoPlayerEvent): VideoPlayerUiState = whe
         errorKind = null,
         errorDetail = null,
         canFallback = false,
+        seekTargetMs = null,
+        seekHoldTicks = 0,
     )
 
     is VideoPlayerEvent.SwitchCompleted -> copy(
@@ -490,6 +498,8 @@ fun VideoPlayerUiState.reduce(event: VideoPlayerEvent): VideoPlayerUiState = whe
         canFallback = false,
         dragging = false,
         dragPositionMs = 0L,
+        seekTargetMs = null,
+        seekHoldTicks = 0,
     )
 
     is VideoPlayerEvent.SimpleModeChanged -> copy(simpleMode = event.on)
@@ -551,11 +561,20 @@ fun VideoPlayerUiState.reduce(event: VideoPlayerEvent): VideoPlayerUiState = whe
     is VideoPlayerEvent.ResumeAvailable -> copy(
         resumeHint = true,
         positionMs = event.positionMs.coerceAtLeast(0L),
+        // 2026-11-28：续播也是一次"刚让内核对准跳过去"，旧采样不许把进度条拖回开头
+        seekTargetMs = event.positionMs.coerceAtLeast(0L),
+        seekHoldTicks = 0,
     )
 
     VideoPlayerEvent.ResumeHintCleared -> copy(resumeHint = false)
 
-    VideoPlayerEvent.SeekStarted -> copy(dragging = true, dragPositionMs = positionMs)
+    // 新的拖拽开始：以上一次落点为准的时代结束了（守卫清除，松手时再重新武装）
+    VideoPlayerEvent.SeekStarted -> copy(
+        dragging = true,
+        dragPositionMs = positionMs,
+        seekTargetMs = null,
+        seekHoldTicks = 0,
+    )
 
     is VideoPlayerEvent.SeekChanged -> copy(
         dragging = true,
@@ -566,6 +585,10 @@ fun VideoPlayerUiState.reduce(event: VideoPlayerEvent): VideoPlayerUiState = whe
         dragging = false,
         positionMs = dragPositionMs,
         ended = false,
+        // 2026-11-28：松手就是"落点"，从这里武装守卫——内核 seek 是异步的，
+        // 紧接着的采样还是旧值，不许把进度条拖回松手前
+        seekTargetMs = dragPositionMs,
+        seekHoldTicks = 0,
     )
 
     is VideoPlayerEvent.SeekedTo -> copy(
@@ -574,6 +597,9 @@ fun VideoPlayerUiState.reduce(event: VideoPlayerEvent): VideoPlayerUiState = whe
         dragPositionMs = event.positionMs.coerceAtLeast(0L),
         dragging = false,
         ended = false,
+        // 2026-11-28：PIP/通知栏跳转、横滑松手都走这里——同样武装落点守卫
+        seekTargetMs = event.positionMs.coerceAtLeast(0L),
+        seekHoldTicks = 0,
     )
 
     // 时间戳重建（R3/R11）：跑起来时清掉上一次的提示，结束时把进度收掉
@@ -604,6 +630,43 @@ fun VideoPlayerUiState.reduce(event: VideoPlayerEvent): VideoPlayerUiState = whe
     is VideoPlayerEvent.TsIndexNoticeRaised -> copy(tsIndexNotice = event.text)
 
     VideoPlayerEvent.TsIndexNoticeCleared -> copy(tsIndexNotice = null)
+}
+
+/**
+ * 内核轮询落地（**2026-11-28**：带 seek 落点守卫）。
+ *
+ * 口径（写在代码里，免得以后又被"简化"掉）：
+ * - 守卫武装时，采样与落点差在 [SeekSettleGuard.TOLERANCE_MS] 以内 ⇒ 采信（关键帧对齐的正常偏差）；
+ * - 采样落后于落点 ⇒ **HOLD**：位置按在落点上（[VideoPlayerUiState.positionMs] 与 dragPositionMs 同步），
+ *   保持次数 +1。这就是"进度条宁可短暂停在落点，也不回滚"；
+ * - 保持用尽（[SeekSettleGuard.MAX_HOLD_TICKS]，约 3 秒）或采样已越过落点更远 ⇒ 采信真实值并解除守卫
+ *   （进度条可以短暂停在落点，但不能永久骗人）。
+ *
+ * 注意：HOLD 取 max(当前位置, 落点)——既不会把进度推到落点之后，也不会把已经合法前进的位置往回拖。
+ * 时长/在播/缓冲/播完这些字段不受守卫影响，照旧由内核说了算。
+ */
+private fun VideoPlayerUiState.ticked(event: VideoPlayerEvent.Tick): VideoPlayerUiState {
+    val sampled = event.positionMs.coerceAtLeast(0L)
+    val base = copy(
+        durationMs = event.durationMs.coerceAtLeast(0L),
+        playing = event.playing,
+        buffering = event.buffering,
+        ended = event.ended,
+    )
+    val target = seekTargetMs ?: return base.copy(positionMs = sampled)
+    return when (SeekSettleGuard.decide(target, sampled, seekHoldTicks)) {
+        SeekSettleGuard.Decision.ACCEPT -> base.copy(
+            positionMs = sampled,
+            seekTargetMs = null,
+            seekHoldTicks = 0,
+        )
+
+        SeekSettleGuard.Decision.HOLD -> base.copy(
+            positionMs = maxOf(positionMs, target),
+            dragPositionMs = maxOf(positionMs, target),
+            seekHoldTicks = seekHoldTicks + 1,
+        )
+    }
 }
 
 /** 换队列/换集：路径与集号一起更新，集号越界会被钳进合法范围。 */

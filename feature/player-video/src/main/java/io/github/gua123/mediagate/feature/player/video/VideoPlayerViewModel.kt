@@ -58,6 +58,9 @@ private const val TAG = "player-video"
  * @param io 列目录 / 断点读写 / 偏好写入所在的调度器；单测注入测试调度器。
  * @param tickMs 进度采样间隔（毫秒）；单测用虚拟时间推进。
  * @param exitScope onCleared 时最后一次写进度用的作用域（此时 viewModelScope 已被取消）。
+ * @param nowMs 单调时钟（毫秒），拖拽预览的去抖/单飞判据吃它。**不能用 SystemClock**：
+ *   纯 JVM 单测里 android.* 是返回 0 的桩（build.gradle 里 isReturnDefaultValues = true），
+ *   时钟永远不动 ⇒ 「停顿 140 ms」这个窗口永远等不到，HUD 就永远不出图。单测注入测试调度器的虚拟时间。
  */
 class VideoPlayerViewModel(
     private val environment: VideoPlayerEnvironment,
@@ -65,6 +68,7 @@ class VideoPlayerViewModel(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val tickMs: Long = TICK_MS,
     private val exitScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : ViewModel() {
 
     // 诊断标记：上次切 LibVLC 把进程带走过 → 界面在再切之前先解释一句（2026-10-03 真机）
@@ -96,6 +100,41 @@ class VideoPlayerViewModel(
      * 单独一条流而不是塞进 [VideoPlayerUiState]：View 不是纯数据，放进去会让状态归约没法纯 JVM 测。
      */
     val videoOutput: StateFlow<View?> = _videoOutput.asStateFlow()
+
+    private val _seekPreview = MutableStateFlow(SeekPreviewUi())
+
+    /**
+     * 横滑拖拽时的预览帧（HUD 里的那张缩略图）。
+     *
+     * 与 [state] 分开的理由见 [SeekPreviewUi]：图片字节进不了纯数据的归约层。
+     */
+    val seekPreview: StateFlow<SeekPreviewUi> = _seekPreview.asStateFlow()
+
+    /**
+     * 「什么时候该抽这一帧」的状态机（去抖 / 单飞 / 同桶不重发）。
+     *
+     * 放在这里而不是状态里：它要记住"在飞的是哪一桶""这一桶最早什么时候被选中"，
+     * 这些是过程量，摊平成不可变状态反而会丢。
+     */
+    private var seekGate = SeekPreviewGate()
+
+    /** 「停顿到点后再问一次」的协程。**只取消它**：在飞的那次抽帧另算，回来还能用。 */
+    private var seekWaitJob: Job? = null
+
+    /** 正在抽帧的协程（单飞：同一时刻只有一个）。 */
+    private var seekFetchJob: Job? = null
+
+    /**
+     * 本次手势里已经取到的帧，按**时间桶**存（最多 8 条，按访问顺序淘汰）。
+     *
+     * 为什么不省掉这一层、直接靠 :app 的 32 条 LRU：那边命中也要走一次 suspend 调用
+     * （本地要 hop 到 IO，远端还要过网），而「拖回刚才看过的位置」应该在手指还没抬起来时就把图换回去。
+     * 这里存的是纯内存引用，拖回去立刻能画。上限 8 = 手指大致会来回的那几段，再多交给 :app。
+     */
+    private val seekFrames = object : LinkedHashMap<Long, ByteArray>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean =
+            size > SEEK_FRAME_CACHE_MAX
+    }
 
     private var engine: PlayerEngine? = null
 
@@ -282,6 +321,7 @@ class VideoPlayerViewModel(
         engineJob?.cancel()
         switchJob?.cancel()
         hostJob?.cancel()
+        resetSeekPreview()
         releaseEngine()
         _state.value = _state.value.copy(playing = false)
         environment.setPlayerVisible(false)
@@ -441,7 +481,8 @@ class VideoPlayerViewModel(
             PlayerGestureZone.VOLUME -> {
                 val v = PlayerEngine.sanitizeVolume(value)
                 _state.update { it.copy(volume = v, verticalValue = v) }
-                engine?.setVolume(v)
+                // 用户手势：App 音量联动系统媒体音量（只有这条路径能写系统音量）
+                engine?.applyGainAndSystemVolume(v)
             }
 
             PlayerGestureZone.BRIGHTNESS -> {
@@ -470,14 +511,19 @@ class VideoPlayerViewModel(
     }
 
     /**
-     * 把当前音量套到内核上（**建/换内核成功之后**调一次，否则新内核又回到 100%）。
+     * 把记住的音量恢复成内核的**播放增益**（**建/换内核成功之后**调一次，否则新内核又回到 100%）。
+     *
+     * **只恢复 App 内增益**（[PlayerEngine.applyGainOnly]）：进播放页/换内核绝不写系统媒体音量、
+     * 也绝不解静音。2026-11-29 真机缺陷就是这条路径借用了手势入口——一进播放页就把系统音量
+     * 拉到记忆值对应的档位（实测 150/150）。系统音量只由用户手势（[updateVerticalGesture] →
+     * [PlayerEngine.applyGainAndSystemVolume]）改。
      *
      * 调用点只有两处：[open] 与 [performSwitch] 里 `engine = created` 之后——不能挂在 init/attachHosts 上，
      * 那条路径上 [engine] 还是 null，等于空转（2026-11-25 修）。
      */
     private fun applyVolumeToEngine() {
         val v = _state.value.volume
-        runCatching { engine?.setVolume(v) }
+        runCatching { engine?.applyGainOnly(v) }
     }
 
     /**
@@ -536,6 +582,17 @@ class VideoPlayerViewModel(
     fun beginSeekGesture() {
         val current = _state.value
         if (current.durationMs <= 0L) return
+        // 新一次手势从头判定：Gate 的「同桶不重发」是**跨手势要重置**的，
+        // 否则在同一个位置第二次按下就永远拿不到帧（:app 那边只是内存命中，重问一次几乎零成本）
+        seekGate.beginGesture()
+        seekFrames.clear()
+        seekWaitJob?.cancel()
+        _seekPreview.value = SeekPreviewUi(
+            positionMs = current.positionMs,
+            bucket = SeekPreviewPlan.bucketOf(current.positionMs),
+            image = null,
+            loading = true,
+        )
         _state.update { it.reduce(VideoPlayerEvent.GestureSeekStarted(current.positionMs)) }
     }
 
@@ -549,12 +606,25 @@ class VideoPlayerViewModel(
         if (current.gestureSeekMs == null) return
         val target = SeekGestureMath.targetMs(current.gestureStartMs, dxFraction, current.durationMs)
         _state.update { it.reduce(VideoPlayerEvent.GestureSeekMoved(target)) }
+        // 先落状态再问 Gate：发出去的 position 与 HUD 上的字同源（都来自 state.gestureSeekMs），
+        // 不会出现「字已经跳到 17 桶、请求还按 15 桶发」的错位。
+        // 图那一侧另算：在飞期间回来的旧桶帧由 isStillWanted 挡在流外，不上屏
+        askPreview(_state.value.gestureSeekMs ?: target)
     }
 
     /** 横滑调进度：松手（提交给内核）。想作废就调 [cancelSeekGesture]。 */
     fun commitSeekGesture() {
         val target = _state.value.gestureSeekMs ?: return
-        _state.update { it.reduce(VideoPlayerEvent.GestureSeekEnded) }
+        // 手指抬了：不再补最后一帧（HUD 已经收掉）。**在飞的那次不取消**——抽帧幂等，
+        // 回来还能给下一次手势用（与 0.1.42 的历史实现一致，也免得白烧一次解码）
+        seekWaitJob?.cancel()
+        seekGate.endGesture()
+        // **2026-11-28**：落点先写进状态（SeekedTo 同时武装 seek 落点守卫）——HUD 收掉当刻进度条
+        // 就要停在用户划到的位置；紧接着的 sampleNow 与 500 ms 的 ticker 采到的还可能全是内核旧值
+        // （LibVLC 的 setTime 异步），守卫会按住它们，否则就是用户报的「快进 20 秒后进度条回滚」。
+        _state.update {
+            it.reduce(VideoPlayerEvent.GestureSeekEnded).reduce(VideoPlayerEvent.SeekedTo(target))
+        }
         engine?.seekTo(target)
         msSinceSave = 0L
         sampleNow()
@@ -564,7 +634,208 @@ class VideoPlayerViewModel(
     /** 横滑调进度：作废（回原处，不动内核）。 */
     fun cancelSeekGesture() {
         if (_state.value.gestureSeekMs == null) return
+        seekWaitJob?.cancel()
+        seekGate.endGesture()
         _state.update { it.reduce(VideoPlayerEvent.GestureSeekEnded) }
+    }
+
+    // ------------------------------------------------------------------ 拖拽预览帧（2026-11-28 用户要求）
+
+    /**
+     * 手指到了 [positionMs]，问一次 Gate 该不该抽帧。
+     *
+     * isLocal **一律 false**：邻桶预热已经由 :app 的 previewFrame 内部做完（它拿得到真实 File，
+     * 判得准"是不是本地"）；这里再判一次只会把同一份预热重复触发一遍，还把时机错开。
+     * durationMs 交给 Gate 去夹（拖到末尾/开头时它会夹在 0..时长，并据此挡住片尾的越界预热）。
+     */
+    private fun askPreview(positionMs: Long) {
+        handlePreview(
+            decision = seekGate.onTarget(
+                positionMs = positionMs,
+                nowMs = nowMs(),
+                isLocal = false,
+                durationMs = _state.value.durationMs,
+            ),
+            askedPositionMs = positionMs,
+        )
+    }
+
+    private fun handlePreview(decision: SeekPreviewDecision, askedPositionMs: Long) {
+        when (decision) {
+            // 这一桶不用再问：如果是"已经取过的桶"（手指拖回来），直接拿小缓存里的帧，不要再转圈
+            SeekPreviewDecision.None -> showCachedPreview(askedPositionMs)
+            is SeekPreviewDecision.Wait -> schedulePreviewRetry(decision)
+            is SeekPreviewDecision.Fetch -> dispatchPreviewFetch(decision)
+            // 当前**恒不可达**（isLocal 一律 false，Gate 只在本地文件成功后才给 Prefetch）。
+            // 保留这个分支只为与 Gate 的决策类型穷尽，不代表这里有条生效的预热路径：
+            // 预热已经由 :app 的 previewFrame 内部按 SeekPreviewPlan.neighbourBuckets 做完，
+            // 这边再发一遍只会命中同一份 LRU，白跑一趟调度。
+            is SeekPreviewDecision.Prefetch -> Unit
+        }
+    }
+
+    /**
+     * 去抖还差一点：等 [SeekPreviewDecision.Wait.dueInMs] 之后拿**同一个位置**再问一次。
+     *
+     * 不 delay 的话，手指停住时不会再有拖动事件进来，这一帧就永远发不出去（HUD 一直「生成中」）；
+     * 而重问前必须核两个条件——手势还在、位置没变：否则就是用户已经滑到别处了，
+     * 旧的重问会把 Gate 的 pending 拉回老位置，表现为 HUD 闪一下旧桶的图再跳回来。
+     *
+     * 这里**只取消上一次的等待**，绝不碰 [seekFetchJob]：在飞的那次抽帧要留着（回来还能用）。
+     */
+    private fun schedulePreviewRetry(wait: SeekPreviewDecision.Wait) {
+        seekWaitJob?.cancel()
+        seekWaitJob = viewModelScope.launch {
+            delay(wait.dueInMs)
+            val current = _state.value.gestureSeekMs
+            if (current == null || current != wait.positionMs) return@launch
+            askPreview(wait.positionMs)
+        }
+    }
+
+    /**
+     * 真去抽帧（单飞）。
+     *
+     * 一次抽完 Gate 可能立刻给出下一桶（在飞期间攒下的最新目标，见 Gate 的「最新优先」），
+     * 所以这里用**同一个协程循环**接着跑，而不是再 launch 一个：换 Job 的话，
+     * 松手/换集时取消的会是新 Job，刚起步的那次就漏网了（等于单飞失效）。
+     */
+    private fun dispatchPreviewFetch(fetch: SeekPreviewDecision.Fetch) {
+        seekFetchJob?.cancel()
+        seekFetchJob = viewModelScope.launch {
+            var next: SeekPreviewDecision = fetch
+            while (true) {
+                next = when (val current = next) {
+                    is SeekPreviewDecision.Fetch -> runPreviewFetch(current)
+                    is SeekPreviewDecision.Wait -> {
+                        schedulePreviewRetry(current)
+                        return@launch
+                    }
+                    SeekPreviewDecision.None, is SeekPreviewDecision.Prefetch -> return@launch
+                }
+            }
+        }
+    }
+
+    /**
+     * 抽一帧并回报结果。**成功、失败、超时都必须回报**：不回报的话 Gate 的"在飞"永远不释放，
+     * 之后每次拖动都被单飞挡 6 秒，HUD 就卡在「生成中」。
+     */
+    private suspend fun runPreviewFetch(fetch: SeekPreviewDecision.Fetch): SeekPreviewDecision {
+        // 小缓存命中：不发请求，但照样当"成功"回报 Gate（它已经把这一桶标成在飞）
+        seekFrames[fetch.bucket]?.let { cached ->
+            showPreview(fetch, cached)
+            return seekGate.onResult(fetch.bucket, success = true, nowMs = nowMs())
+        }
+        val path = _state.value.path
+        val startedAt = nowMs()
+        val bytes = if (path.isEmpty()) {
+            null
+        } else {
+            // 真机排查用：这条链路"有没有真的发请求"只能从 logcat 看出来（HUD 上只有一张图）。
+            // 只在真发请求/真回来时打一行，等待（去抖）阶段不打，免得拖一次刷几十行
+            AppLog.d(TAG, "SeekPreview 请求 bucket=" + fetch.bucket + " pos=" + fetch.positionMs)
+            try {
+                // 兜底超时：远端 socket 卡住时不能让它一直占着单飞（SeekPreviewPlan 里有取 6 秒的理由）
+                withTimeoutOrNull(SeekPreviewPlan.IN_FLIGHT_TIMEOUT_MS) {
+                    environment.previewFrame(path, fetch.positionMs)
+                }
+            } catch (e: CancellationException) {
+                // 取消照旧往外抛：播放页都退了，再写状态纯属添乱
+                throw e
+            } catch (t: Throwable) {
+                AppLog.w(TAG, "取预览帧失败：" + redactPath(path) + " @" + fetch.positionMs, t)
+                null
+            }
+        }
+        // 失败与超时合并成同一行（调用方只关心"这一桶有没有拿到"），路径不做进日志：
+        // bucket 已经能定位到 5 秒区间，打全路径会把内网目录结构抄进 logcat
+        val elapsedMs = nowMs() - startedAt
+        if (bytes == null || bytes.isEmpty()) {
+            AppLog.d(TAG, "SeekPreview 失败 bucket=" + fetch.bucket + " 用时=" + elapsedMs + "ms")
+        } else {
+            AppLog.d(TAG, "SeekPreview 完成 bucket=" + fetch.bucket + " bytes=" + bytes.size + " 用时=" + elapsedMs + "ms")
+        }
+        val image = bytes?.takeIf { it.isNotEmpty() }
+        if (image != null) {
+            // 帧先无条件进缓存：手指已经滑走也不亏，拖回来还能命中
+            seekFrames[fetch.bucket] = image
+            showPreview(fetch, image)
+        } else if (isStillWanted(fetch.bucket)) {
+            // 失败不占位（同一桶还能再试，Gate 负责放行）：HUD 退回「生成中…」，
+            // 绝不留着上一桶的帧——那等于给用户看错时间点的画面
+            _seekPreview.value = SeekPreviewUi(
+                positionMs = fetch.positionMs,
+                bucket = fetch.bucket,
+                image = null,
+                loading = false,
+            )
+        }
+        return seekGate.onResult(fetch.bucket, success = image != null, nowMs = nowMs())
+    }
+
+    /**
+     * 这一帧还配得上 HUD 吗：手势还在、而且手指**仍停在同一个时间桶**。
+     *
+     * 第二条件是必需的（真机拖快时必然出现）：第 15 桶在飞、用户已经滑到第 17 桶，
+     * 15 的结果这时才回来——不挡的话会把 15 的图先画在写着 17 的 HUD 上，几百毫秒后才被 17 覆盖，
+     * 正是 [seekGestureBy] 里要避免的「A 桶的帧配 B 桶的时间」。
+     * 帧照样进缓存，只是不显示（下一次拖回来能立刻用）。
+     */
+    private fun isStillWanted(bucket: Long): Boolean {
+        val gestureSeekMs = _state.value.gestureSeekMs ?: return false
+        return SeekPreviewPlan.bucketOf(gestureSeekMs) == bucket
+    }
+
+    /**
+     * 把一帧写进流（只写"当前该显示的那一帧"）。
+     *
+     * 松手之后回来的帧**不写**（HUD 已经收掉，写了只会让下一次手势的初始状态带着旧图）；
+     * 手指已经滑到别的桶也不写。帧本身已经进了小缓存，下次重问能命中。
+     */
+    private fun showPreview(fetch: SeekPreviewDecision.Fetch, image: ByteArray) {
+        if (!isStillWanted(fetch.bucket)) return
+        _seekPreview.value = SeekPreviewUi(
+            positionMs = fetch.positionMs,
+            bucket = fetch.bucket,
+            image = image,
+            loading = false,
+        )
+    }
+
+    /** 小缓存里有这一桶就直接显示（手指拖回已取过的位置，不该再转一次圈）。 */
+    private fun showCachedPreview(positionMs: Long) {
+        val durationMs = _state.value.durationMs
+        val clamped = if (durationMs > 0L) {
+            positionMs.coerceIn(0L, durationMs)
+        } else {
+            positionMs.coerceAtLeast(0L)
+        }
+        val bucket = SeekPreviewPlan.bucketOf(clamped)
+        val image = seekFrames[bucket] ?: return
+        if (_seekPreview.value.bucket == bucket && _seekPreview.value.image === image) return
+        _seekPreview.value = SeekPreviewUi(
+            positionMs = clamped,
+            bucket = bucket,
+            image = image,
+            loading = false,
+        )
+    }
+
+    /**
+     * 换片 / 重新加载 / 退出播放页：把预览这条链路整个清空。
+     *
+     * 不清的话，上一个视频的帧会挂在新视频的 HUD 上（桶号一样、画面完全不同），
+     * 用户第一眼看到的是"另一部片子的截图"。
+     */
+    private fun resetSeekPreview() {
+        seekWaitJob?.cancel()
+        seekFetchJob?.cancel()
+        seekWaitJob = null
+        seekFetchJob = null
+        seekGate = SeekPreviewGate()
+        seekFrames.clear()
+        _seekPreview.value = SeekPreviewUi()
     }
 
     /** 内核互切（R9）：Media3 ⇄ LibVLC，位置/倍速/解码档位/字幕全部保持。 */
@@ -769,6 +1040,7 @@ class VideoPlayerViewModel(
         resumeJob?.cancel()
         repairJob?.cancel()
         tsIndexJob?.cancel()
+        resetSeekPreview()
         // 离开播放页就把视频后端切回正常根目录（否则浏览页会看到修复缓存目录）
         environment.exitRepairRoot()
         releaseEngine()
@@ -792,6 +1064,8 @@ class VideoPlayerViewModel(
      */
     private fun load(path: String) {
         loadJob?.cancel()
+        // 换片：上一个视频的预览帧绝不能挂在新视频的 HUD 上（桶号相同、画面完全不同）
+        resetSeekPreview()
         _state.update { it.reduce(VideoPlayerEvent.LoadStarted(path)) }
         loadJob = viewModelScope.launch {
             // 代理是本地同步对象，不占 IO：公网预取可能把 IO 线程全占住时，这里再 hop 一次
@@ -975,6 +1249,7 @@ class VideoPlayerViewModel(
         advancedEpisodes.remove(path)
         val backendId = source?.backendId ?: environment.backend.value?.id ?: return
         loadJob?.cancel()
+        resetSeekPreview()
         loadJob = viewModelScope.launch {
             saveProgress(current.positionMs)
             _state.update { it.reduce(VideoPlayerEvent.EpisodeOpened(current.siblingPaths, index)) }
@@ -1292,6 +1567,9 @@ class VideoPlayerViewModel(
 
         /** 播放中写断点的间隔（R18 要求每 5 秒一次）。 */
         const val PROGRESS_SAVE_INTERVAL_MS = 5_000L
+
+        /** 本次手势里最多留几帧预览（再多交给 :app 的 32 条 LRU）。 */
+        const val SEEK_FRAME_CACHE_MAX = 8
 
         /** 续播提示停留时长。 */
         const val RESUME_HINT_MS = 4_000L

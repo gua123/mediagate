@@ -85,13 +85,46 @@ interface PlayerEngine {
     /**
      * **音量倍率**（2026-10-03 用户要求：「右侧上下为调整音量，同时增加音量上限为 200%」）。
      *
-     * 1.0 = 原始音量；上限 [MAX_VOLUME]（200%）。口径：0~100% 走播放器自身音量，
-     * 100%~200% 用系统增益（Media3 侧 LoudnessEnhancer；LibVLC 自身就支持到 200）。
+     * 口径（2026-11-28 需求 A 修正，用户原话：「app 中将声音调整到 100% 时，手机本身音量应该
+     * 也调整到 100%，app 中多出的 100% 应该是纯音量增强」）：
+     * - **App 100% = 系统媒体音量最大**；0~100% 的响度全部由系统媒体音量承载，
+     *   播放器自身增益恒为 1.0（不再额外放大）；
+     * - 100%~200% 把系统媒体音量钉在最大，多出来的部分才是纯增益（200% = 6.02 dB；
+     *   Media3 侧按**毫贝**下发，见 [AudioVolumePlanner.boostMillibels]）。
+     *
+     * 以上是**用户手势路径**（[applyGainAndSystemVolume]）的口径；**恢复路径**（[applyGainOnly]）
+     * 不写系统音量，增益 = App 倍率本身——可以 < 1（0% 即静音、50% 即一半振幅）。
+     *
+     * 换算（含「拿不到系统音量上限」的退化）见 [AudioVolumePlanner]；落系统音量见 [SystemMediaVolume]。
+     * 旧口径（0~100% 压在播放器自身音量上）会出现「App 200% 而手机音量只有 20%」——听起来并不响，
+     * 这正是需求 A 要修的现象。
      */
     val volume: Float
 
-    /** 设置音量倍率（实现内部夹到 0..[MAX_VOLUME]）。 */
-    fun setVolume(volume: Float)
+    /**
+     * **只写 App 内播放增益**（恢复路径专用，2026-11-29 真机缺陷修）。
+     *
+     * 恢复路径 = 建内核 / 换内核 / 恢复记忆值：这里只把**App 倍率本身**写成播放器增益
+     * （口径见 [AudioVolumePlanner.gainOnly]：0% 即静音、50% 就是一半振幅、>100% 由内核侧换算承载；
+     * LibVLC 写 `player.volume`，Media3 写 `player.volume` + LoudnessEnhancer），
+     * **绝不写系统媒体音量，也绝不解静音**。
+     *
+     * 为什么单独开一个入口：进播放页把系统音量按记忆值拉到最大档、还顺手解除静音，
+     * 是用户明确不能接受的行为（"实测把系统音量拉到 150/150"）。系统媒体音量只有一个合法的写者——
+     * 用户手势路径（[applyGainAndSystemVolume]）。
+     *
+     * 实现内部把 [volume] 夹到 0..[MAX_VOLUME]；[volume] 属性与持久化的 App 倍率语义不变。
+     */
+    fun applyGainOnly(volume: Float)
+
+    /**
+     * **写 App 内播放增益，并按 App 音量联动系统媒体音量**（用户手势专用）。
+     *
+     * 只有用户主动拖动音量（右侧上下滑）才会走到这里：按 [AudioVolumePlanner] 的口径
+     * 「App 100% = 系统媒体音量最大」，把系统媒体音量档位一起写下去（防抖 + 防回环见
+     * [SystemMediaVolume]）。恢复路径一律用 [applyGainOnly]，不得借用这个入口。
+     */
+    fun applyGainAndSystemVolume(volume: Float)
 
     /**
      * 内核自己记的"这次播放"指标（一行中文，可直接显示）；null = 这个内核不提供。

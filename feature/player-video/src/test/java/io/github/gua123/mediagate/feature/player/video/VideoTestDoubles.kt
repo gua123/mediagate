@@ -1,6 +1,7 @@
 package io.github.gua123.mediagate.feature.player.video
 
 import android.view.View
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -66,17 +67,29 @@ internal class FakePlayerEngine(
 
     override val speed: Float get() = speedValue
 
-    /** 音量真身（同上，setVolume 是接口方法）。 */
+    /** 音量真身（同上，两个 applyGain* 是接口方法）。 */
     var volumeValue: Float = 1f
 
     override val volume: Float get() = volumeValue
 
-    /** 记录每一次音量设置，便于断言"切内核后音量被重新套上"。 */
-    val volumeCalls = mutableListOf<Float>()
+    /**
+     * 恢复路径（进播放页 / 换内核 / 恢复记忆值）的调用记录：只该有这一个入口。
+     *
+     * 2026-11-29 真机缺陷就发生在这里——恢复路径如果借用了手势入口，会把系统媒体音量一起写掉。
+     */
+    val gainOnlyCalls = mutableListOf<Float>()
 
-    override fun setVolume(volume: Float) {
+    /** 用户手势路径（右侧上下滑）的调用记录：只有它才允许联动系统媒体音量。 */
+    val gainSystemCalls = mutableListOf<Float>()
+
+    override fun applyGainOnly(volume: Float) {
         volumeValue = PlayerEngine.sanitizeVolume(volume)
-        volumeCalls += volumeValue
+        gainOnlyCalls += volumeValue
+    }
+
+    override fun applyGainAndSystemVolume(volume: Float) {
+        volumeValue = PlayerEngine.sanitizeVolume(volume)
+        gainSystemCalls += volumeValue
     }
 
     /** 解码档位真身（同上，setDecoderMode 是接口方法）。 */
@@ -93,6 +106,14 @@ internal class FakePlayerEngine(
 
     /** 当前播放位置（毫秒），测试直接改。 */
     var position: Long = 0L
+
+    /**
+     * `seekTo` 是否**立刻**改变 [position]（默认 true，与之前的假内核一致）。
+     *
+     * 置 false 用来模拟真机：LibVLC 的 `setTime` 是异步的、Media3 的 `currentPosition` 也可能滞后，
+     * seekTo 之后采到的仍是旧位置（2026-11-28 进度条回滚用例）。
+     */
+    var seekMovesPosition: Boolean = true
 
     /** 总时长（毫秒），测试直接改。 */
     var duration: Long = 0L
@@ -135,7 +156,7 @@ internal class FakePlayerEngine(
     }
 
     override fun seekTo(positionMs: Long) {
-        position = positionMs
+        if (seekMovesPosition) position = positionMs
         seekCalls += positionMs
         calls += "seekTo:" + positionMs
     }
@@ -252,6 +273,8 @@ internal class FakeVideoPlaybackHost : VideoPlaybackHost {
 internal class FakeVideoPreferences(
     engine: EngineKind = EngineKind.MEDIA3,
     decoderMode: DecoderMode = DecoderMode.AUTO_HW,
+    /** 记住的音量倍率（模拟"上次离开时调到 150%"）：进播放页会拿它恢复。 */
+    override var playerVolume: Float = 1f,
 ) : VideoPlayerPreferences {
 
     private val _engine = MutableStateFlow(engine)
@@ -274,6 +297,14 @@ internal class FakeVideoPreferences(
     override suspend fun setDecoderMode(mode: DecoderMode) {
         decoderWrites += mode
         _decoderMode.value = mode
+    }
+
+    /** 拖完音量松手才写；记下来便于断言"手势收尾落盘"。 */
+    val volumeWrites = mutableListOf<Float>()
+
+    override suspend fun setPlayerVolume(volume: Float) {
+        volumeWrites += volume
+        playerVolume = volume
     }
 
 }
@@ -438,6 +469,32 @@ internal class FakeVideoPlayerEnvironment(
 
     override suspend fun prefetchSeek(path: String, positionMs: Long, durationMs: Long) {
         prefetchCalls += path to positionMs
+    }
+
+    // ---- 拖拽预览帧（2026-11-28）：调用记录 + 可控返回 ----
+
+    /** previewFrame 的调用记录（路径 to 位置毫秒）；"同一桶不重发""单飞"全靠它断言。 */
+    val previewCalls = mutableListOf<Pair<String, Long>>()
+
+    /** 每个位置返回什么字节（默认一张 4 字节的假图）；返回 null 模拟抽帧失败。 */
+    var previewBytes: (positionMs: Long) -> ByteArray? = { ByteArray(4) { 7 } }
+
+    /**
+     * 挂起闸门：非空时 previewFrame 会等它完成（模拟"抽帧还没回来"）。
+     *
+     * 用同一个 CompletableDeferred 反复 await 是安全的：完成后所有后来的 await 立即返回，
+     * 于是"第二次抽帧"天然是瞬时的，测试只需要控制第一次何时回来。
+     */
+    var previewGate: CompletableDeferred<Unit>? = null
+
+    /** 抽帧抛异常的注入点（验证"失败也要回报 Gate，单飞不能卡住"）。 */
+    var previewFails: Throwable? = null
+
+    override suspend fun previewFrame(path: String, positionMs: Long): ByteArray? {
+        previewCalls += path to positionMs
+        previewGate?.await()
+        previewFails?.let { throw it }
+        return previewBytes(positionMs)
     }
 }
 

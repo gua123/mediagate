@@ -23,6 +23,14 @@
     -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!--
+      视频播放的音量语义（2026-11-28 需求 A）：App 100% 要等于系统媒体音量最大，
+      所以内核会写 STREAM_MUSIC 的档位（AudioManager.setStreamVolume）。
+      普通权限、安装即授予、无需运行时申请；缺了它会抛 SecurityException，
+      App 内 0~100% 就成了点不动的假刻度（只剩 >100% 的纯增益还有效）。
+    -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
     <!-- 本地媒体（R1/R12）：媒体库入口可选，全盘访问在设置页引导 -->
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />

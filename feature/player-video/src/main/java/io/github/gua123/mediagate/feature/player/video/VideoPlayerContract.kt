@@ -261,6 +261,29 @@ interface VideoPlayerEnvironment {
      * 拿不到索引或没有分段缓存时**什么都不做**（不是错误）。
      */
     suspend fun prefetchSeek(path: String, positionMs: Long, durationMs: Long = 0L) = Unit
+
+    /**
+     * 取 [positionMs] 处的缩略图（拖拽进度时显示在 HUD 上；**2026-11-28 用户要求**：
+     * 「播放页横向拖动进度时，在拖动位置附近显示该时间点的缩略图」）。
+     *
+     * 为什么放在宿主：抽帧要 MediaMetadataRetriever + 一条能随机读的 RandomAccessSource，
+     * 这两样只有 :app 拿得到（本地文件还要走「文件直读」那条快路，比 MediaDataSource 快一个量级）；
+     * 缓存也只能放 :app（按「路径 + 5 秒桶」32 条 LRU），于是**来回拖同一段不会反复解码**。
+     * 本模块只负责节流判据（[SeekPreviewGate]），不做解码。
+     *
+     * 口径：
+     * - **不抛异常**：抽不到（格式不支持 / 远端断开 / 位置越界）一律返回 null，
+     *   界面把 HUD 退化成「时间 + 预览生成中」——预览只是锦上添花，不能影响拖动本身；
+     * - 返回**已编码的图片字节**（约 240 px 宽），由界面自己解码成 Bitmap；
+     * - 远端每取一帧都要过网拉一段数据，所以调用方必须按 5 秒桶节流
+     *   （同一桶只问一次，见 [SeekPreviewPlan.BUCKET_MS]）。
+     *
+     * 默认返回 null（JVM 单测与没有宿主的场景行为不变：HUD 只显示时间）。
+     *
+     * @param path 媒体路径（与播放用的同一个 path；本地文件就是真实文件路径）。
+     * @param positionMs 目标时间点（毫秒，调用方已夹在 0..时长 内）。
+     */
+    suspend fun previewFrame(path: String, positionMs: Long): ByteArray? = null
 }
 
 /**

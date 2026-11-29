@@ -132,6 +132,16 @@ import io.github.gua123.mediagate.media.engine.EngineKind
 private val CONTROL_SCRIM = Color.Black.copy(alpha = 0.6f)
 
 /**
+ * 拖拽预览缩略图的固定尺寸。
+ *
+ * 240×135 与 :app 抽帧的宽度（240 px）同量级：图放大到 240 dp 在手机上刚好清晰，
+ * 又不会因为"原图尺寸未知"而让 HUD 忽大忽小。**固定尺寸是硬要求**：
+ * 图还没来、图来了、图坏了都必须占同一块地方，否则 HUD 的文字会跟着上下跳。
+ */
+private val PREVIEW_HUD_WIDTH = 240.dp
+private val PREVIEW_HUD_HEIGHT = 135.dp
+
+/**
  * 视频播放页（R1 视频 / R4 拖拽 / R9 多内核 / R10 硬软解 / R16 全中文）。
  *
  * 结构：全屏黑底 → AndroidView 挂引擎给的画面（Media3 是 PlayerView、LibVLC 是 VLCVideoLayout）→
@@ -168,6 +178,8 @@ fun VideoPlayerScreen(
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
     val output by viewModel.videoOutput.collectAsStateWithLifecycle()
+    // 拖拽预览帧（与主状态分开的一条流：图是字节数组，进不了纯数据的归约层）
+    val seekPreview by viewModel.seekPreview.collectAsStateWithLifecycle()
 
     // 后台回前台：系统可能已经销毁 Surface；通知 VLC 重新 detach/attach 输出，
     // 否则声音继续但画面全黑（2026-11-15 用户反馈「只能后台播放」）。
@@ -393,12 +405,15 @@ fun VideoPlayerScreen(
             )
         }
 
-        // 横滑调进度的 HUD（只显示目标时间与位移量；预览缩略图已按用户要求移除）
+        // 横滑调进度的 HUD：缩略图（该时间点的一帧）+ 位移量 + 目标时间。
+        // 图由 ViewModel 的 seekPreview 流给出（去抖 / 单飞 / 同桶不重发都在那边判）；
+        // 拿不到图时 HUD 在原地显示「生成中…」，拖动本身照常可用。
         state.gestureSeekMs?.let { target ->
             SeekGestureHud(
                 targetMs = target,
                 startMs = state.gestureStartMs,
                 durationMs = state.durationMs,
+                preview = seekPreview,
                 modifier = Modifier.align(Alignment.Center),
             )
         }
@@ -620,11 +635,6 @@ private fun PipBadge(modifier: Modifier = Modifier) {
     )
 }
 
-/**
- * 横滑调进度的 HUD（**2026-10-03 用户要求**：不弹控制也能拖，且要**预览缩略图**）。
- *
- * 预览帧由 :app 抽（拿不到就只显示"±位移 + 目标时间"，拖动本身照常可用）。
- */
 /** 竖直手势（亮度/音量）的中央提示：一行字，和其它 HUD 一样半透明黑底白字。 */
 @Composable
 private fun VerticalGestureHud(text: String, modifier: Modifier = Modifier) {
@@ -638,11 +648,21 @@ private fun VerticalGestureHud(text: String, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * 横滑调进度的 HUD（**2026-10-03 用户要求**：不弹控制也能拖、且要有**预览缩略图**）。
+ *
+ * 布局是"图在上、字在下"：手指横滑时视线落在拖到的位置上，图先到眼、数字是补充；
+ * 三个元素都按固定高度摆，图从"生成中"换成真帧时 HUD 不会跳。
+ *
+ * 渲染本身没有单测（Compose 要 Android 绘制管线）：可测的那部分——
+ * 「没图必须给一句占位文案」——被抽成了 [SeekPreviewHud.placeholder]；其余靠真机验收。
+ */
 @Composable
 private fun SeekGestureHud(
     targetMs: Long,
     startMs: Long,
     durationMs: Long,
+    preview: SeekPreviewUi,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -652,6 +672,38 @@ private fun SeekGestureHud(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        // 缩略图：固定 240×135 的黑底圆角框。黑底是有意的——抽帧失败时它就是个"空画框"，
+        // 比直接在画面上半透明留白干净（画面本身可能是亮的，白底会糊成一片）
+        Box(
+            modifier = Modifier
+                .size(PREVIEW_HUD_WIDTH, PREVIEW_HUD_HEIGHT)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            // 按字节数组 remember：拖动中每来一帧解一次 JPEG/PNG 就够，别每次重组都解
+            val bitmap: ImageBitmap? = remember(preview.image) {
+                preview.image?.let { bytes ->
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                }
+            }
+            val hint = SeekPreviewHud.placeholder(hasImage = bitmap != null)
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = null,
+                    // Fit：解码出来的宽高比可能与 16:9 略有出入，留黑边也比裁掉画面内容强
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else if (hint != null) {
+                Text(
+                    text = hint,
+                    color = Color.White.copy(alpha = 0.75f),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
         Text(
             text = SeekGestureMath.deltaLabel(targetMs - startMs),
             color = Color.White,
@@ -1156,6 +1208,9 @@ private fun PlayerOptionsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                // 横屏下条目比屏幕高：不加滚动时「画面缩放 / App 音量 / 极简模式」会被直接裁掉
+                // （2026-11-27 真机截图确认只显示到「解码模式」）
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),

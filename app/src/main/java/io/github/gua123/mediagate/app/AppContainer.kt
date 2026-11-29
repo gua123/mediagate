@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
 import android.provider.Settings
+import android.util.LruCache
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.room.Room
@@ -79,6 +80,7 @@ import io.github.gua123.mediagate.feature.player.audio.AudioRepeatMode
 import io.github.gua123.mediagate.feature.viewer.image.ImageTooLargeException
 import io.github.gua123.mediagate.feature.viewer.image.ImageViewerEnvironment
 import io.github.gua123.mediagate.feature.viewer.image.MAX_VIEWER_IMAGE_BYTES
+import io.github.gua123.mediagate.feature.player.video.SeekPreviewPlan
 import io.github.gua123.mediagate.feature.player.video.VideoPipActionSink
 import io.github.gua123.mediagate.feature.player.video.VideoPipHost
 import io.github.gua123.mediagate.feature.player.video.VideoPlaybackHost
@@ -997,6 +999,23 @@ class AppContainer(context: Context) :
 
         override val backend: StateFlow<StorageBackend?> get() = videoBackend
 
+        /**
+         * 拖拽预览帧的小缓存（按「路径 + 5 秒桶」；**2026-11-28**，沿用 0.1.42 的做法）。
+         *
+         * 为什么要缓存：拖动时同一个 5 秒段会被反复经过，而抽一帧是几十到几百毫秒；
+         * 用户明确要求「有内存缓存」——32 条 × 240 px WebP 不过几百 KB，换来回拖不重复解码。
+         * 只放内存（不落盘）：预览是过程产物，退出播放页就该丢。
+         */
+        private val previewCache = LruCache<String, ByteArray>(PREVIEW_CACHE_SIZE)
+
+        /**
+         * 预览帧专用抽帧器：**只走 MMR**（失败就返回 null，不折腾 FFmpeg）。
+         *
+         * 与缩略图管线（[ThumbnailRepository] 那套「主策略 + 兜底」）刻意分开：
+         * 预览要的是「快」，慢一步就等于没有；FFmpeg 兜底适合慢慢补封面，不适合拖动。
+         */
+        private val previewExtractor: FrameExtractor = MediaMetadataRetrieverFrameExtractor()
+
         override fun setPlayerVisible(visible: Boolean) {
             videoPlayerVisible = visible
         }
@@ -1098,6 +1117,90 @@ class AppContainer(context: Context) :
             // 没有索引时的兜底换算由纯函数负责（参数不可用 ⇒ null ⇒ 不动，宁可不动也不瞎猜）
             val offset = PrefetchTargets.offsetForPosition(positionMs, durationMs, size) ?: return
             cache.prefetchParallel(path, offset, PREFETCH_BYTES, concurrency = 2)
+        }
+
+        /**
+         * 拖拽预览帧（**2026-11-28 用户要求**：「播放页横向拖动进度时，在拖动位置附近显示该时间点的缩略图」）。
+         *
+         * 三件事缺一件真机就不好用（0.1.42 的教训）：
+         * 1. **本地文件直读**：给 MMR 一个 File，比让它通过 MediaDataSource 一点点 readAt 快一个量级；
+         *    滑动手势要的是即时反馈，慢一步就等于「没有」。直读拿不到时再回退到后端 openRead
+         *    （历史实现就是这样：不能因为「不是文件」就直接放弃）。
+         * 2. **按「路径 + 5 秒桶」缓存 32 条，且只在成功时写**：失败也写进去等于把这个桶永久判死，
+         *    之后用户再拖回来也拿不到帧，只能一直「生成中」。
+         * 3. **只对本地文件预热邻桶**：远端每抽一帧都要过网拉数据，预热等于「用户还没看就先花两份流量」，
+         *    正撞上「远端文件不要拖一次拉一堆流量」这条要求；本地是磁盘直读，预热才划算
+         *    （历史行为就是如此，保持）。
+         *
+         * 失败一律吞掉返回 null：HUD 退化成「预览生成中 / 只显示时间」，不影响拖动本身。
+         * 只有协程取消照旧往外抛（播放页都退了，再解码纯属浪费）。
+         */
+        override suspend fun previewFrame(path: String, positionMs: Long): ByteArray? = withContext(Dispatchers.IO) {
+            val at = positionMs.coerceAtLeast(0L)
+            val bucket = at / PREVIEW_BUCKET_MS
+            val key = path + "@" + bucket
+            previewCache.get(key)?.let { return@withContext it }
+            // 本地真实文件 = 路径本身就是个文件；content:// 之类交给后端，不要拿去 File 试探
+            val local = if (path.startsWith("content://")) null else File(path).takeIf { it.isFile }
+            val bytes = try {
+                val direct = local?.let { previewExtractor.extractFromFile(it, at, PREVIEW_WIDTH_PX) }
+                if (direct != null && direct.isNotEmpty()) {
+                    direct
+                } else {
+                    val backend = videoBackend.value
+                    if (backend == null) {
+                        null
+                    } else {
+                        backend.openRead(path).use { stream ->
+                            previewExtractor.extract(
+                                source = stream.asRandomAccessSource(
+                                    knownSize = if (stream.length > 0L) stream.length else -1L,
+                                ),
+                                mimeHint = null,
+                                positionMs = at,
+                                targetWidth = PREVIEW_WIDTH_PX,
+                            )
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                AppLog.w(TAG, "取预览帧失败：" + redactPath(path) + " @" + at, t)
+                null
+            }
+            if (bytes == null || bytes.isEmpty()) return@withContext null
+            previewCache.put(key, bytes)
+            // 邻桶预热只在**本次抽到了**并且是**本地文件**时做（失败就别再白烧两份 CPU）
+            if (local != null) warmNeighbourPreviews(local, path, bucket)
+            bytes
+        }
+
+        /**
+         * 预热相邻预览桶（±1 个 [PREVIEW_BUCKET_MS]），**只用于本地文件**。
+         *
+         * 为什么异步且 best-effort：预热只是让「下一次拖动」几乎瞬时出图，
+         * 来不及或失败都不该影响任何界面行为；挂在 ioScope 上，播放页退出也能跑完。
+         * 「哪几个桶」的判据统一放在 [SeekPreviewPlan.neighbourBuckets]（纯函数、有单测），
+         * 免得这里和拖拽判据各写一套 ±1 慢慢走偏。
+         */
+        private fun warmNeighbourPreviews(local: File, path: String, bucket: Long) {
+            for (target in SeekPreviewPlan.neighbourBuckets(bucket, isLocal = true)) {
+                val key = path + "@" + target
+                if (previewCache.get(key) != null) continue
+                ioScope.launch {
+                    val at = SeekPreviewPlan.positionOf(target)
+                    val bytes = try {
+                        previewExtractor.extractFromFile(local, at, PREVIEW_WIDTH_PX)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        AppLog.w(TAG, "预热预览帧失败：" + local.name + " @" + at, t)
+                        null
+                    }
+                    if (bytes != null && bytes.isNotEmpty()) previewCache.put(key, bytes)
+                }
+            }
         }
 
             /** 播放页每次打开文件后上报一行指标（起播 / seek 等待 / 丢帧 / 欠载 / 音画偏差）。 */
@@ -2269,6 +2372,20 @@ class AppContainer(context: Context) :
 
         /** 拖拽预取的字节数（R4）：4 MB = 一个段。 */
         const val PREFETCH_BYTES = 4L * 1024 * 1024
+
+        /**
+         * 拖拽预览帧的时间桶（毫秒；**2026-11-28** 恢复 0.1.42 的能力）。
+         *
+         * 必须与 :feature:player-video 的 SeekPreviewPlan.BUCKET_MS 同一口径：
+         * 界面按它判「同桶不重发」，这里按它算缓存 key——两边一旦错开，缓存等于没有。
+         */
+        const val PREVIEW_BUCKET_MS = 5_000L
+
+        /** 预览图宽度（像素）：HUD 里放得下就行，别为预览花大成本（沿用 0.1.42 的 240 px）。 */
+        const val PREVIEW_WIDTH_PX = 240
+
+        /** 预览帧缓存条数：32 条 × 240 px WebP ≈ 几百 KB，够覆盖一次拖动经过的轨迹。 */
+        const val PREVIEW_CACHE_SIZE = 32
 
         /** TS 索引缓存目录（R4）：与 :media:tsext 的 TsIndexStore 配套。 */
         const val TS_INDEX_DIR = "ts-index"

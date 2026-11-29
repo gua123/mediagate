@@ -93,10 +93,30 @@ class VlcEngine(
 
     override val speed: Float get() = playbackSpeed
 
-    /** 音量倍率（0..200%）：LibVLC 音量单位就是百分比，原生支持到 200。 */
+    /** 音量倍率（0..200%，App 侧刻度）；落法见 [playerGain] 与 [SystemMediaVolume]。 */
     private var playbackVolume: Float = 1f
 
     override val volume: Float get() = playbackVolume
+
+    /**
+     * 播放器自身增益（1.0 = 原样）。口径按路径分两种（2026-11-29 修注释）：
+     * - **手势路径**（[applyGainAndSystemVolume]）：≤100% 恒为 1.0（响度交给系统媒体音量），
+     *   只有 100%~200% 才会 >1（纯增益）；
+     * - **恢复路径**（[applyGainOnly]）：增益 = App 倍率本身，可以 <1（0% 即静音、50% 即一半振幅）。
+     *
+     * 焦点 duck 只乘在这一层上。
+     *
+     * 与 [playbackVolume] 分开存的原因：[applyVolumeToPlayer] 会被重建管线、Playing 事件、焦点变化
+     * 这些**非用户手势**的路径复用，它们只能读这个字段，绝不能顺手再写系统音量。
+     */
+    private var playerGain: Float = 1f
+
+    /**
+     * 系统媒体音量（2026-11-28 需求 A）：**只有用户手势入口 [applyGainAndSystemVolume] 写它**。
+     * 恢复路径（[applyGainOnly]）/ rebuildPipeline / Playing / 焦点变化一律只动 [playerGain]，
+     * 避免与系统互相反写（防回环）。
+     */
+    private val systemVolume = SystemMediaVolume(appContext)
 
     // ---- 音频焦点（Media3 会自己管；LibVLC 不会，换内核后不能把这行为弄丢） ----
 
@@ -643,19 +663,55 @@ class VlcEngine(
     }
 
     /**
-     * 音量：LibVLC 自己就支持 0..200（单位是百分比），所以 200% 上限在这里是原生能力，
-     * 不需要像 Media3 那样外挂音效增益。
+     * **用户手势路径**：写 App 内增益，并按 App 音量联动系统媒体音量
+     * （2026-11-28 需求 A 口径：**App 100% = 系统媒体音量最大**，超过 100% 才是纯增益）。
+     *
+     * LibVLC 的 `player.volume` **不是线性增益**：audiotrack 模块对 >100% 的部分按立方放大
+     * （v³，200% = 8 倍 = +18 dB，见 [AudioVolumePlanner.vlcVolumePercent] 里的二进制证据），
+     * 所以下发时必须先换刻度（200% → 126），否则 VLC 比 Media3 响 12 dB 且必削波。于是：
+     * - 0~100%：[systemVolume] 写系统媒体音量，`player.volume` 恒为 100（播放器不再额外放大）；
+     * - 100%~200%：系统媒体音量钉在最大，`player.volume` = 100·∛v（100~126 的纯增益）。
+     *
+     * 系统音量**只在这一个入口写**（防抖 + 防回环在 [SystemMediaVolume] 里）：
+     * 恢复记忆值走 [applyGainOnly]，重建管线、Playing 补写、来电 duck 只走 [applyVolumeToPlayer]。
      */
-    override fun setVolume(volume: Float) {
+    override fun applyGainAndSystemVolume(volume: Float) {
         playbackVolume = PlayerEngine.sanitizeVolume(volume)
+        val route = systemVolume.planFor(playbackVolume)
+        // true = 系统音量已在该档位（或本来就一样）；false = 写不进去/不该写
+        val routed = systemVolume.apply(route)
+        // 系统音量就位 ⇒ 播放器只承载「超过 100% 的纯增益」；
+        // 落不下去（没权限/免打扰/拿不到上限）⇒ 退回旧语义 = v，保证 App 里的刻度仍然能调响度。
+        // 判断收在 AudioVolumePlanner.playerGain 里（纯函数、可单测），与 Media3 内核共用同一份口径
+        playerGain = AudioVolumePlanner.playerGain(route, routed, playbackVolume)
         applyVolumeToPlayer()
     }
 
-    /** 把 [playbackVolume]（必要时乘上 duck 系数）写到 LibVLC。 */
+    /**
+     * **恢复路径**（建核 / 换核 / 恢复记忆值）：只写播放器自身增益 = **App 倍率本身**
+     * （[AudioVolumePlanner.gainOnly]；>100% 的立方刻度换算仍在 [applyVolumeToPlayer] 里）。
+     *
+     * **完全不碰 [systemVolume]**：不 apply、也不读上限——进播放页不该替用户改系统媒体音量，
+     * 更不该解静音（2026-11-29 真机缺陷：恢复记忆值把系统音量拉到 150/150）。
+     */
+    override fun applyGainOnly(volume: Float) {
+        playbackVolume = PlayerEngine.sanitizeVolume(volume)
+        playerGain = AudioVolumePlanner.gainOnly(playbackVolume)
+        applyVolumeToPlayer()
+    }
+
+    /**
+     * 把播放器自身增益 [playerGain]（必要时乘上 duck 系数）写到 LibVLC。
+     *
+     * **不碰系统音量**：这条路径会被 applyGainOnly / rebuildPipeline / Playing / 焦点变化复用，
+     * 那些都不是用户手势——写系统音量只允许发生在 [applyGainAndSystemVolume] 里（2026-11-28 需求 A）。
+     */
     private fun applyVolumeToPlayer() {
-        val effective = if (duckedByFocus) playbackVolume * 0.2f else playbackVolume
+        val effective = if (duckedByFocus) playerGain * 0.2f else playerGain
         try {
-            player.volume = (effective * 100f).roundToInt().coerceIn(0, 200)
+            // 换刻度收在纯函数里（LibVLC 立方 / ≤100% 线性，见 AudioVolumePlanner.vlcVolumePercent）：
+            // 直接把 effective×100 写进去，200% 会变成 v³=8 倍（+18 dB）——与 Media3 的 +6 dB 差 12 dB。
+            player.volume = AudioVolumePlanner.vlcVolumePercent(effective)
         } catch (t: RuntimeException) {
             AppLog.w(TAG, "设置 LibVLC 音量失败", t)
         }
@@ -703,7 +759,9 @@ class VlcEngine(
             }
 
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (playbackVolume > 0.2f) {
+                // 判据看播放器增益：手势路径 ≤100% 恒 1.0、恢复路径 = App 倍率（可 <1），
+                // 两种口径下都不能拿 playbackVolume 代替（2026-11-29 修注释）
+                if (playerGain > 0.2f) {
                     duckedByFocus = true
                     applyVolumeToPlayer()
                 }
@@ -831,8 +889,9 @@ class VlcEngine(
      * 诊断卡一行：解码档位、网络缓存，外加 **aout 模块 / 当前路由 / 播放器音量**（2026-11-25）。
      *
      * 后三项是「视频没声音」的排障三件套：模块选错、路由没跟到蓝牙耳机、音量被拖到 0，
-     * 三者互不相干，都得能一眼看出来。音量取 `player.volume`（0..200 的百分比，与 setVolume 同单位）——
-     * 报 0 就说明确实是自己把音量压到零了，而不是 aout 没建起来。
+     * 三者互不相干，都得能一眼看出来。音量同时报两个数（2026-11-28 需求 A 之后两者不再相等）：
+     * `player.volume`（0..200 的**播放器增益**，100 = 原样）与 App 侧刻度（用户看到的 %）——
+     * 前者报 100 而 App 报 100% 是正常现象（响度由系统媒体音量承载），报 0 才是真把增益压到零了。
      * 注：LibVLC 3.7.7 没有公开的「当前 aout」getter（javap 核对过），这里报的是我们显式传下去的模块名。
      */
     override fun metricsLine(): String {
@@ -841,7 +900,7 @@ class VlcEngine(
             " · 网络缓存 " + cache.sanitized().networkCachingMs + " ms" +
             " · 输出 " + VlcAudioRoute.AOUT_ANDROID_AUDIOTRACK +
             " · 路由 " + VlcAudioRoute.label(routedOutputDevice()?.type) +
-            " · 音量 " + playerVolume + "%"
+            " · 音量 " + playerVolume + "%（增益）· App " + (playbackVolume * 100f).roundToInt() + "%"
     }
 
     override fun positionMs(): Long = player.time.coerceAtLeast(0L)
@@ -983,7 +1042,7 @@ class VlcEngine(
             )
             MediaPlayer.Event.Playing -> {
                 (attachedView as? VlcVideoSurface)?.removeCallbacks(outputRetryRunnable)
-                // 音量要等音频输出（aout）真的起来再写一次（2026-11-25）：在此之前的 setVolume
+                // 音量要等音频输出（aout）真的起来再写一次（2026-11-25）：在此之前下发的音量
                 // 可能被 LibVLC 丢弃——表现就是切内核/切解码档位/重进播放页后音量留在 100%。
                 applyVolumeToPlayer()
                 moveTo(EngineState.Ready)
