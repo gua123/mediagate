@@ -37,9 +37,10 @@
 
 ## 5. 当前进度
 
-- 线上正式版 **0.1.112 / versionCode 113**（0.1.109、0.1.110、0.1.111 已连续发布）。
+- 线上正式版 **0.1.115 / versionCode 116**（0.1.109～0.1.114 已连续发布）。
 - 2026-11 完成连接模型简化：单地址/单网络类型、全量复制连接（复制后打开副本编辑器）。
 - 2026-11-12 视频内核改为 LibVLC 3.7.7 + 硬解 + LAN/WAN 缓存；回环代理恢复，独立进程探针把关，失败自动回落 Media3。
 - 2026-11-17 修两处浏览器/存储层缺陷：① 超时被当成取消抛出 → 界面永久「正在加载…」（0.1.111）；② 硬超时后作废 SFTP 会话，避免卡死线程拖死后续请求（0.1.112）。
 - **2026-11-18 修复 SFTP 大文件播不出**（三个 bug）：① 存储层 newFixedThreadPool(12) 被永不返回的 JSch 阻塞读占满 → 后续 withContext 排队、连 openRead 第一行都进不去，改 newCachedThreadPool；② SftpRangeStream 里 absolute = pos 少加流起点 start → 任何偏移都从文件第 0 字节读，VLC 请求尾部拿到 ftyp、报 moov atom not found，改 absolute = start + pos；③ 播放页返回只导航不停播，新增 VideoPlayerViewModel.stop()（返回/左上角走它，HOME/锁屏仍保持后台播放）。新增 LoopbackProxyRealSftpTest（真 SFTP + 真代理）钉住大偏移读取，改存储层后务必跑它。
+- **2026-11-29 发布 0.1.115**（versionCode 116，六项）：① 蓝牙耳机下视频没声音——LibVLC 音频输出钉死 `--aout=android_audiotrack`、`AudioDeviceCallback` 路由一变就重建输出并用 `:start-time` 续位置、蓝牙起播预热（经典 300 ms / LE 100 ms）、起播收敛为唯一入口 `startPlayback()`（7c6eeeb）；② WebDAV 流内并行读——稳态 3 路 × 1 MiB、起播 8 MiB 用 4 路、429/503 降级 + Retry-After、`parallelReadWindows` 开关（默认 3，0 = 旧行为，3403b92）；③ 横屏播放设置弹层加 `verticalScroll` + 源码护栏测试；④ 音量语义重构——手势路径 App ≤100% 联动系统媒体音量（100% = 系统满档）、>100% 纯增强、LibVLC 立方刻度换算（200% 下发 126%，两内核响度对齐）、恢复路径只写 App 内增益（2026-11-29 真机缺陷：恢复记忆值把系统音量拉到 150/150）；⑤ 拖动进度条显示缩略图（`SeekPreviewGate` 去抖/单飞 + HUD「生成中…」+ 手势内 8 条缓存 + :app 32 条 LRU）；⑥ `SeekSettleGuard` 防快进后进度回滚（真机 560 采样 0 负增量）。全量 JVM 单测 **1670 例 0 失败**（1 例缓存基准按 `MEDIAGATE_BENCHMARK` 环境变量跳过）。
 - 本机无安卓设备，真机验收靠用户（adb over mDNS 可远程调试）。
